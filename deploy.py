@@ -11,11 +11,12 @@ import urllib.request
 
 import oci
 
-from ledger import (Ledger, check, stamp, now, NoRedirect, HISTORY, ACCEPTED, RUNNING,
+from ledger import (Ledger, check, stamp, now, slot, ZONE, NoRedirect, HISTORY, ACCEPTED, RUNNING,
                     EMPTY, THROTTLE, UNSENT, brief_wait, signature)
 from machine import Host
 
 SCHEDULE = '49 1,3,5,7,9,11,13,15,17,19,21,23 * * *'
+FOLLOW_UP = '19 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
 
 
 def allowed(env, cfg):
@@ -28,9 +29,18 @@ def allowed(env, cfg):
           and re.fullmatch('[a-f0-9]{40}', env['REVIEWED'])
           and env.get('RUNNER_DEBUG') != '1' and env.get('ACTIONS_STEP_DEBUG') != 'true'
           and now() < stamp(cfg['expires']) and cfg['exclusive_free'] is True)
-    check(event == 'workflow_dispatch' or (event == 'schedule' and env['SCHEDULE'] == SCHEDULE
+    check(event == 'workflow_dispatch' or (event == 'schedule' and env['SCHEDULE'] in (SCHEDULE, FOLLOW_UP)
           and env['AUTO'] == 'single' and env.get('NOTIFY') in ('private', 'mobile')))
     return event == 'schedule'
+
+
+def follow_up_due(t, key):
+    """A late follow-up cannot claim the beginning of another window."""
+    local = t.astimezone(ZONE)
+    start = local.replace(hour=local.hour - local.hour % 2, minute=49, second=0, microsecond=0)
+    if start > local:
+        start -= dt.timedelta(hours=2)
+    return bool(key and slot(start) == slot(local) == key and local >= start + dt.timedelta(minutes=30))
 
 
 def push(kind):
@@ -121,6 +131,8 @@ def execute(journal, factory, scheduled):
     if mode in ('wait','claim'):
         maintenance(journal, now())
     if mode in ('wait', 'busy'):
+        return 'normal'
+    if mode == 'claim' and os.environ.get('SCHEDULE') == FOLLOW_UP and not follow_up_due(now(), key):
         return 'normal'
     if mode in ('done', 'check') and journal.noted(rows[0], 'push_online'):
         return 'normal'

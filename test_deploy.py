@@ -4,6 +4,7 @@ import io
 import json
 import os
 import urllib.error
+from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -70,6 +71,80 @@ class Offline(TestCase):
         self.journal.reserve.assert_not_called()
         self.host.submit.assert_not_called()
         self.assertEqual(self.host.inventory.call_count,2)
+
+    def test_follow_up_schedule_and_permissions(self):
+        flow=(Path(__file__).parent/'.github/workflows/deploy.yml').read_text(encoding='utf8')
+        self.assertEqual([s.strip() for s in flow.splitlines() if '- cron:' in s],
+                         ["- cron: '"+cron+"'" for cron in (d.SCHEDULE,d.FOLLOW_UP)])
+        self.assertIn('group: single-host',flow)
+        self.assertIn('cancel-in-progress: false',flow)
+        self.assertIn('runs-on: ubuntu-24.04',flow)
+        env=dict(self.env,SCHEDULE=d.FOLLOW_UP)
+        self.assertTrue(d.allowed(env,self.cfg))
+        for field,value in dict(GITHUB_RUN_ATTEMPT='2',AUTO='validate',GITHUB_ACTOR_ID='8',
+                                REVIEWED='e'*40,SCHEDULE='19 * * * *').items():
+            with self.subTest(field=field),self.assertRaises(j.Hold):
+                d.allowed(dict(env,**{field:value}),self.cfg)
+        self.assertFalse(d.allowed(dict(env,GITHUB_EVENT_NAME='workflow_dispatch'),self.cfg))
+
+    def test_all_follow_ups_share_the_original_window(self):
+        def hours(cron):
+            minute,utc,rest=cron.split(' ',2)
+            self.assertEqual(rest,'* * *')
+            return sorted(((int(h)+9)%24,int(minute)) for h in utc.split(','))
+        self.assertEqual(hours(d.SCHEDULE),[(h,49) for h in range(0,24,2)])
+        self.assertEqual(hours(d.FOLLOW_UP),[(h,19) for h in range(1,24,2)])
+        rows=self.start
+        for i in range(12):
+            t=T+2*i*H
+            backup=t+H/2
+            self.assertTrue(d.follow_up_due(backup.astimezone(dt.timezone.utc),j.slot(t)))
+            self.assertEqual(j.decision(self.cfg,rows,[],t),('claim',j.slot(t)))
+            rows=[row(i+2,t,owner=i%2==0)]+rows
+            self.assertEqual(j.decision(self.cfg,rows,[],backup),('wait',None))
+        self.assertEqual(len(rows)-1,12)
+
+    def test_missed_primary_falls_back_once(self):
+        os.environ['SCHEDULE']=d.FOLLOW_UP
+        self.clock.return_value=T+H/2
+        self.journal.inspect.return_value=self.start,j.decision(self.cfg,self.start,[],T+H/2)
+        self.journal.reserve.return_value=row(2,T+H/2,j.PENDING,'open')
+        self.call()
+        self.journal.reserve.assert_called_once_with(self.start,j.slot(T))
+        self.host.submit.assert_called_once()
+        self.push.assert_called_once_with('online')
+
+    def test_follow_up_never_repeats_a_client_claim(self):
+        os.environ['SCHEDULE']=d.FOLLOW_UP
+        self.clock.return_value=T+H/2
+        for owner in (True,False):
+            for body in (j.EMPTY,j.THROTTLE):
+                rows=[row(2,T,body,owner=owner)]+self.start
+                self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[],T+H/2)
+                self.call()
+        self.journal.reserve.assert_not_called()
+        self.host.submit.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_delayed_follow_up_cannot_preempt_next_primary(self):
+        os.environ['SCHEDULE']=d.FOLLOW_UP
+        for t in (T,T+H/2-dt.timedelta(seconds=1),T+2*H-dt.timedelta(minutes=32),T+2*H):
+            self.clock.return_value=t
+            self.journal.inspect.return_value=self.start,('claim',j.slot(t))
+            self.call()
+        self.journal.reserve.assert_not_called()
+        self.host.submit.assert_not_called()
+        self.assertFalse(d.follow_up_due(T.replace(hour=0,minute=0),None))
+        self.assertFalse(d.follow_up_due(T+H/2,j.slot(T+2*H)))
+
+    def test_two_hours_start_at_confirmation_not_first_contact(self):
+        primary=T+14*H
+        close=primary-dt.timedelta(seconds=15)
+        rows=[dict(row(2,close-dt.timedelta(seconds=21)),closed_at=close.isoformat())]+self.start
+        for t in (primary,primary+H/2,close+2*H-dt.timedelta(seconds=1)):
+            self.assertEqual(j.decision(self.cfg,rows,[],t),('wait',None))
+        for t in (close+2*H,primary+2*H):
+            self.assertEqual(j.decision(self.cfg,rows,[],t),('claim',j.slot(primary+2*H)))
 
     def test_shared_day(self):
         rows=self.start
