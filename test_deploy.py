@@ -1,6 +1,9 @@
 """Offline policy tests. No cloud credentials or network required."""
 import datetime as dt
+import io
+import json
 import os
+import urllib.error
 from types import SimpleNamespace as Obj
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -24,6 +27,9 @@ def row(n, t, body=j.EMPTY, state='closed', owner=True):
 class Offline(TestCase):
     def setUp(self):
         self.enterContext(patch('socket.socket.connect',side_effect=AssertionError('offline')))
+        self.enterContext(patch('urllib.request.build_opener')).return_value.open.side_effect=AssertionError('offline')
+        self.sleep=self.enterContext(patch('time.sleep'))
+        self.clock=self.enterContext(patch.object(d,'now',return_value=T))
         self.enterContext(patch.dict(os.environ,{'NOTIFY':'mobile'},clear=True))
         self.base=row(1,T-4*H)
         self.cfg=dict(owner='example',owner_id=7,project_id=8,release='c'*40,exclusive_free=True,
@@ -114,6 +120,44 @@ class Offline(TestCase):
         with self.assertRaises(j.Hold):self.call()
         self.host.submit.assert_not_called()
 
+    def test_race_before_post(self):
+        book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
+        book.inspect=Mock(return_value=([self.entry]+self.start,('busy',None)))
+        book.api=Mock()
+        self.assertIsNone(book.reserve(self.start,j.slot(T)))
+        book.api.assert_not_called()
+        self.journal.reserve.return_value=None
+        self.call()
+        self.host.submit.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_post_loses_race_retires_only_our_unused_claim(self):
+        book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
+        book.inspect=Mock(return_value=(self.start,('claim',j.slot(T))))
+        ours=row(3,T,j.PENDING,'open')
+        book.api=Mock(return_value=ours)
+        book.record=Mock()
+        self.assertIsNone(book.reserve(self.start,j.slot(T)))
+        book.record.assert_called_once_with(ours,j.UNSENT,'closed')
+
+    def test_competing_claim_seen_before_launch(self):
+        book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
+        book.inspect=Mock(return_value=(self.start,('claim',j.slot(T))))
+        later=row(3,T,j.PENDING,'open',False)
+        book.api=Mock(side_effect=[self.entry,[later,self.entry]+self.start])
+        book.record=Mock()
+        self.assertIsNone(book.reserve(self.start,j.slot(T)))
+        book.record.assert_called_once_with(self.entry,j.UNSENT,'closed')
+
+    def test_ambiguous_post_never_unlocked_or_retried(self):
+        book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
+        book.inspect=Mock(return_value=(self.start,('claim',j.slot(T))))
+        book.api=Mock(side_effect=TimeoutError())
+        book.record=Mock()
+        with self.assertRaises(TimeoutError):book.reserve(self.start,j.slot(T))
+        book.api.assert_called_once()
+        book.record.assert_not_called()
+
     def test_drift(self):
         self.host.inventory.side_effect=['one','two']
         with self.assertRaises(j.Hold):self.call()
@@ -150,6 +194,203 @@ class Offline(TestCase):
             self.host.submit.side_effect=error
             with self.assertRaises(type(error)):self.call()
             self.journal.record.assert_not_called()
+
+    def test_short_wait_then_recheck(self):
+        rows=[row(2,T)]+self.start
+        t=T+2*H-dt.timedelta(seconds=22)
+        self.clock.return_value=t
+        self.journal.inspect.side_effect=[(rows, ('wait',None)), (rows, ('claim',j.slot(t)))]
+        self.call()
+        self.sleep.assert_called_once_with(23)
+        self.assertEqual(self.journal.inspect.call_count,2)
+        self.host.submit.assert_called_once()
+
+    def test_other_client_won_while_waiting(self):
+        rows=[row(2,T)]+self.start
+        self.clock.return_value=T+2*H-dt.timedelta(seconds=22)
+        self.journal.inspect.side_effect=[(rows,('wait',None)),([row(3,T+2*H)]+rows,('wait',None))]
+        self.call()
+        self.sleep.assert_called_once_with(23)
+        self.host.submit.assert_not_called()
+        self.journal.reserve.assert_not_called()
+
+    def test_no_wait_beyond_limits(self):
+        rows=[row(2,T)]+self.start
+        self.assertEqual(j.brief_wait(self.cfg,rows,T+H),0)
+        self.assertEqual(j.brief_wait(self.cfg,rows,T+2*H-dt.timedelta(seconds=90)),0)
+        cfg=dict(self.cfg,expires=(T+2*H).isoformat())
+        self.assertEqual(j.brief_wait(cfg,rows,T+2*H-dt.timedelta(seconds=20)),0)
+        self.assertEqual(j.brief_wait(self.cfg,[self.entry]+self.start,T+2*H),0)
+
+    def test_wait_obeys_repeated_throttle(self):
+        rows=[row(3,T+2*H,j.THROTTLE),row(2,T,j.THROTTLE)]+self.start
+        self.assertEqual(j.brief_wait(self.cfg,rows,T+4*H-dt.timedelta(seconds=30)),0)
+        self.assertEqual(j.brief_wait(self.cfg,rows,T+6*H-dt.timedelta(seconds=30)),31)
+
+    def test_running_after_delayed_boot(self):
+        self.host.online.side_effect=[False,False,False,True]
+        self.call()
+        self.assertEqual(self.host.online.call_count,4)
+        self.assertEqual(self.sleep.call_count,3)
+        self.host.submit.assert_called_once()
+        self.push.assert_called_once_with('online')
+        self.assertIn('push_online',self.notes)
+
+    def test_poll_timeout_does_not_release_host(self):
+        self.host.online.side_effect=TimeoutError()
+        with self.assertRaises(TimeoutError): self.call()
+        self.journal.record.assert_called_once_with(self.entry,j.ACCEPTED+'d'*64,'open')
+        self.host.submit.assert_called_once()
+        self.push.assert_not_called()
+
+    def test_accepted_but_stalled(self):
+        receipt=dict(self.entry,body=j.ACCEPTED+'d'*64)
+        self.journal.inspect.return_value=([receipt],('check','d'*64))
+        self.host.online.return_value=False
+        self.call()
+        self.push.assert_not_called()
+        self.clock.return_value=T+2*H
+        self.call()
+        self.call()
+        self.push.assert_called_once_with('hold')
+        self.host.submit.assert_not_called()
+        self.journal.record.assert_not_called()
+
+    def test_preflight_early_timeout_is_verified_unsent(self):
+        self.host.inventory.side_effect=TimeoutError()
+        self.call()
+        self.journal.validate.assert_called_once()
+        self.journal.record.assert_called_once_with(self.entry,j.UNSENT,'closed')
+        self.host.submit.assert_not_called()
+        self.push.assert_not_called()
+
+    def test_failure_to_revalidate_cannot_unlock(self):
+        self.host.inventory.side_effect=TimeoutError()
+        self.journal.validate.side_effect=j.Hold()
+        with self.assertRaises(j.Hold):self.call()
+        self.journal.record.assert_not_called()
+        self.host.submit.assert_not_called()
+
+    def test_permission_denied_cannot_unlock(self):
+        self.host.inventory.side_effect=oci.exceptions.ServiceError(403,'Forbidden',{},'')
+        with self.assertRaises(oci.exceptions.ServiceError):self.call()
+        self.journal.record.assert_not_called()
+        self.host.submit.assert_not_called()
+
+    def test_retry_only_reads(self):
+        book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
+        book.verify_repo=Mock()
+        book._send=Mock(side_effect=[TimeoutError(),{'ok':True}])
+        self.assertEqual(book.api('/issues/2'),{'ok':True})
+        for exc in [TimeoutError(),urllib.error.HTTPError('',503,'',{},None)]:
+            book._send=Mock(side_effect=exc)
+            with self.assertRaises(OSError):book.api('/issues',{'body':j.PENDING})
+            book._send.assert_called_once()
+        for code in (401,403,404,429):
+            book._send=Mock(side_effect=urllib.error.HTTPError('',code,'',{},None))
+            with self.assertRaises(OSError):book.api('')
+            book._send.assert_called_once()
+
+    def test_lost_patch_ack_only_reads_receipt(self):
+        book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
+        receipt=dict(self.entry,body=j.ACCEPTED+'e'*64)
+        book.api=Mock(side_effect=[self.entry,TimeoutError(),self.entry,receipt])
+        self.assertEqual(book.record(self.entry,receipt['body'],'open'),receipt)
+        self.assertEqual(sum(len(c.args)>1 for c in book.api.call_args_list),1)
+
+    def test_unknown_patch_result_blocks(self):
+        book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
+        book.api=Mock(side_effect=[self.entry,TimeoutError(),dict(self.entry,number=99)])
+        with self.assertRaises(j.Hold):book.record(self.entry,j.EMPTY,'closed')
+        self.assertEqual(sum(len(c.args)>1 for c in book.api.call_args_list),1)
+
+    def test_reminder_only_while_needed(self):
+        self.cfg.update(review_after=T.isoformat(),expires=(T+30*24*H).isoformat())
+        self.journal.api.return_value=self.base
+        d.maintenance(self.journal,T-H)
+        self.push.assert_not_called()
+        for _ in range(2):d.maintenance(self.journal,T)
+        self.push.assert_called_once_with('schedule')
+        for _ in range(2):d.maintenance(self.journal,T+24*24*H)
+        self.assertEqual([x.args[0] for x in self.push.call_args_list],['schedule','expiry'])
+        self.journal.api.return_value=dict(self.base,body='tampered')
+        with self.assertRaises(j.Hold):d.maintenance(self.journal,T)
+
+    def test_no_private_token_in_outage_check(self):
+        env=dict(self.env,GITHUB_REPOSITORY='example/public',GITHUB_RUN_ID='12')
+        for prev in ('success','failure'):
+            data={'workflow_runs':[{'id':12},dict(head_sha=self.cfg['release'],event='schedule',
+                        status='completed',conclusion=prev)]}
+            res=io.BytesIO(json.dumps(data).encode())
+            res.status=200
+            with patch('urllib.request.build_opener') as client:
+                client.return_value.open.return_value=res
+                res.geturl=lambda:client.return_value.open.call_args.args[0]
+                d.alert_on_loss_of_journal(self.cfg,env)
+                self.assertEqual(client.return_value.open.call_args.args,
+                    ('https://api.github.com/repos/example/public/actions/workflows/deploy.yml/runs?branch=main&event=schedule&per_page=10',))
+        self.push.assert_called_once_with('hold')
+
+    def test_disabled_mode_and_invalid_topic(self):
+        with patch.dict(os.environ,dict(self.env,PROFILE=json.dumps(self.cfg),PHONE_TOPIC='invalid')):
+            with self.assertRaises(j.Hold):d.run()
+        with self.assertRaises(j.Hold):d.allowed(dict(self.env,AUTO='off'),self.cfg)
+        self.push.assert_not_called()
+
+    def test_scheduled_provision_with_no_private_runner(self):
+        # The private side provides API metadata and issues only. No runner
+        # capacity, private jobs, PC service, or workflow dispatch is available.
+        cfg=dict(self.cfg,journal='example/private',journal_id=11,revision='a'*40,
+                 flow='owner.yml',guards={'OVERAGE':'BLOCK_OVERAGE'},
+                 messages={'online':'up','push_online':'confirmed'})
+        book=j.Ledger(cfg,'dummy')
+        details={'private':True,'has_issues':True,'archived':False,'id':11,
+                 'full_name':cfg['journal'],'owner':{'id':7},'default_branch':'main'}
+        rows=[self.base]
+        comments=[]
+        def api(path,data=None,method=None):
+            if path=='':return details
+            if path=='/git/ref/heads/main':return {'object':{'sha':cfg['revision']}}
+            if path=='/actions/workflows/owner.yml':return {'state':'active'}
+            if path=='/actions/variables?per_page=100':
+                return {'variables':[{'name':'OVERAGE','value':'BLOCK_OVERAGE'}]}
+            if path==j.HISTORY:return list(rows)
+            if path==j.OPEN:return [x for x in rows if x['state']=='open']
+            if path=='/issues':
+                self.assertEqual(len(rows),1)
+                self.assertEqual(data,dict(title=self.entry['title'],body=j.PENDING))
+                rows.insert(0,self.entry)
+                return rows[0]
+            if path=='/issues/2':
+                if data is not None:
+                    self.assertEqual(method,'PATCH')
+                    rows[0]=rows[0]|data
+                return rows[0]
+            if path=='/issues/2/comments?per_page=100':return comments
+            if path=='/issues/2/comments':
+                comments.append(dict(user=dict(id=7),body=data['body']))
+                return comments[-1]
+            self.fail('unexpected endpoint')
+        book.api=api
+        with patch.object(j,'now',return_value=T):
+            for _ in range(2):
+                d.execute(book,lambda:self.host,d.allowed(self.env,self.cfg))
+        self.assertEqual(rows[0]['body'],j.RUNNING+'d'*64)
+        self.assertEqual(len(rows),2)
+        self.host.submit.assert_called_once()
+        self.push.assert_called_once_with('online')
+        self.assertEqual(len(comments),2)
+
+    def test_no_attempt_on_billing_or_workflow_stop(self):
+        cfg=dict(self.cfg,journal='example/private',revision='a'*40,
+                 flow='owner.yml',guards={'OVERAGE':'BLOCK_OVERAGE'})
+        book=j.Ledger(cfg,'dummy')
+        book.verify_repo=Mock()
+        for flow,guard in [('disabled_manually','BLOCK_OVERAGE'),('active','')]:
+            book.api=Mock(side_effect=[{'object':{'sha':cfg['revision']}},{'state':flow},
+                                {'variables':[{'name':'OVERAGE','value':guard}]}])
+            with self.assertRaises(j.Hold):d.execute(book,lambda:self.host,True)
+        self.host.submit.assert_not_called()
 
     def test_expected_errors_do_not_push(self):
         for status,code,msg,expected in [(500,'InternalError','Out of host capacity.',j.EMPTY),

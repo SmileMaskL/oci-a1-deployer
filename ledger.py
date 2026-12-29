@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+import urllib.error
 import urllib.request
 from email.utils import parsedate_to_datetime
 
@@ -69,13 +70,34 @@ def same(a, b):
                                     and x['updated_at'] == y['updated_at'] for x, y in zip(a, b))
 
 
+def next_eligible(rows):
+    streak = 0
+    for row in rows:
+        if row['body'] != THROTTLE:
+            break
+        streak += 1
+    delay = (2, 2, 4, 8, 16, 24)[min(streak, 5)]
+    return stamp(rows[0]['closed_at']) + dt.timedelta(hours=delay)
+
+
+def brief_wait(cfg, rows, t):
+    """Only after a verified wait. Never cross a slot or change the deadline."""
+    if not rows or rows[0]['state'] != 'closed' or not slot(t):
+        return 0
+    wake = next_eligible(rows) + dt.timedelta(seconds=1)
+    seconds = (wake - t).total_seconds()
+    if not 0 < seconds <= 90 or wake >= stamp(cfg['expires']) or slot(t) != slot(wake):
+        return 0
+    return seconds if decision(cfg, rows, [], wake) == ('claim', slot(t)) else 0
+
+
 def decision(cfg, rows, opened, t):
     check(t.utcoffset() is not None and t < stamp(cfg['expires']))
     check(isinstance(rows, list) and rows and len(rows) == min(rows[0]['number'], 16))
     top = rows[0]
     check(top['number'] >= len(cfg['anchors']) >= 1)
     check(same(opened, [top] if top['state'] == 'open' else []))
-    count = streak = 0
+    count = 0
     last = t
     outcome = None
     for idx, row in enumerate(rows):
@@ -108,13 +130,10 @@ def decision(cfg, rows, opened, t):
         else:
             check(row['state'] == 'closed' and created <= stamp(row['closed_at']) <= t)
             check(body in (EMPTY, THROTTLE, UNSENT if human else INTERRUPTED))
-            if idx == streak and body == THROTTLE:
-                streak += 1
     if outcome:
         return outcome
     key = slot(t)
-    delay = (2, 2, 4, 8, 16, 24)[min(streak, 5)]
-    due = stamp(top['closed_at']) + dt.timedelta(hours=delay)
+    due = next_eligible(rows)
     if not key or count >= 12 or t < due or any(top['title'] == p + key for p in cfg['prefixes']):
         return 'wait', None
     return 'claim', key
@@ -123,6 +142,14 @@ def decision(cfg, rows, opened, t):
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         raise Hold()
+
+
+def interrupted(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (500, 502, 503, 504)
+    if isinstance(exc, urllib.error.URLError):
+        exc = exc.reason
+    return isinstance(exc, (TimeoutError, ConnectionError))
 
 
 class Ledger:
@@ -137,6 +164,16 @@ class Ledger:
         if data is not None:
             check(re.fullmatch(r'/issues(?:/[1-9]\d*(?:/comments)?)?', path))
             self.verify_repo()
+        try:
+            return self._send(path, data, method)
+        except OSError as exc:
+            # Never repeat a write. Verify its effect by reading the resource.
+            if data is not None or method not in (None, 'GET') or not interrupted(exc):
+                raise
+            time.sleep(2)
+            return self._send(path, data, method)
+
+    def _send(self, path, data, method):
         req = urllib.request.Request(self.root + path,
             data=json.dumps(data).encode() if data is not None else None, method=method,
             headers={'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/json',
@@ -169,18 +206,29 @@ class Ledger:
 
     def reserve(self, rows, key):
         current, status = self.inspect()
+        if status[0] in ('busy','wait','check','done'):
+            return None
         check(same(rows, current) and status == ('claim', key))
         row = self.api('/issues', {'title': self.cfg['prefixes'][1] + key, 'body': PENDING})
         check(row['user']['id'] == self.cfg['owner_id'] and row['user']['login'] == self.cfg['owner'])
-        check(row['number'] == rows[0]['number']+1 and row['state'] == 'open'
+        check(type(row['number']) is int and row['number'] > rows[0]['number'] and row['state'] == 'open'
               and row['created_at'] == row['updated_at'] and row['body'] == PENDING)
         check(row['title'] == self.cfg['prefixes'][1] + key and slot(stamp(row['created_at'])) == key)
+        if row['number'] != rows[0]['number'] + 1:
+            # A competing client got the next number. This exact POST returned
+            # our own unused reservation. Never alter a competitor or an unknown POST.
+            self.record(row, UNSENT, 'closed')
+            return None
         for delay in (0, 1, 2, 4, 8):
             if delay:
                 time.sleep(delay)
             seen = self.api(HISTORY)
             if same(seen, [row] + rows[:15]):
                 return row
+            if seen and seen[0]['number'] > row['number'] and any(
+                    item['id'] == row['id'] and same([row], [item]) for item in seen):
+                self.record(row, UNSENT, 'closed')
+                return None
             check(same(seen, rows))
         raise Hold()
 
@@ -198,10 +246,21 @@ class Ledger:
               or (state == 'open' and re.fullmatch(ACCEPTED + '[a-f0-9]{64}', body)))) or
               (state == 'open' and row['body'].startswith(ACCEPTED)
                and body == RUNNING + row['body'][len(ACCEPTED):]))
-        self.api(route, {'body': body, 'state': state}, 'PATCH')
-        new = self.api(route)
-        check(new['id'] == row['id'] and new['state'] == state and new['body'] == body)
-        return new
+        try:
+            self.api(route, {'body': body, 'state': state}, 'PATCH')
+        except OSError as exc:
+            if not interrupted(exc):
+                raise
+        for delay in (0, 1, 3):
+            if delay:
+                time.sleep(delay)
+            new = self.api(route)
+            check(all(new[k] == row[k] for k in ('id','number','title','created_at'))
+                  and new['user']['id'] == row['user']['id'] and 'pull_request' not in new)
+            if new['state'] == state and new['body'] == body:
+                return new
+            check(same([new], [row]))
+        raise Hold()
 
     def noted(self, row, kind):
         path = '/issues/' + str(row['number']) + '/comments?per_page=100'
@@ -216,5 +275,14 @@ class Ledger:
         text = '@' + self.cfg['owner'] + ' ' + self.cfg['messages'][kind]
         text += '\n\n<!-- deploy-' + kind + ' -->'
         if not self.noted(row, kind):
-            self.api(path, {'body': text})
-            check(self.noted(row, kind))
+            try:
+                self.api(path, {'body': text})
+            except OSError as exc:
+                if not interrupted(exc):
+                    raise
+            for delay in (0, 1, 3):
+                if delay:
+                    time.sleep(delay)
+                if self.noted(row, kind):
+                    return
+            raise Hold()
