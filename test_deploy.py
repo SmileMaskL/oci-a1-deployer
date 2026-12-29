@@ -72,6 +72,130 @@ class Offline(TestCase):
         self.host.submit.assert_not_called()
         self.assertEqual(self.host.inventory.call_count,2)
 
+    def reserved(self):
+        self.cfg.update(appointment=T.isoformat())
+        self.journal.api.return_value=self.base
+        return dict(self.env,GITHUB_EVENT_NAME='workflow_dispatch',GITHUB_JOB='timed',
+                    SCHEDULE='',PURPOSE='appointment')
+
+    def test_timer_preflight_is_read_only(self):
+        env=self.reserved()
+        self.clock.return_value=T-H
+        self.call(d.allowed(dict(env,GITHUB_JOB='inspect'),self.cfg))
+        self.host.submit.assert_not_called()
+        self.journal.reserve.assert_not_called()
+        self.push.assert_not_called()
+        for k,v in dict(GITHUB_RUN_ATTEMPT='2',GITHUB_ACTOR_ID='0',AUTO='off',NOTIFY='private',
+                        GITHUB_JOB='timer',PURPOSE='validate',SCHEDULE=d.SCHEDULE).items():
+            with self.subTest(k=k),self.assertRaises(j.Hold):
+                d.allowed(dict(env,**{k:v}),self.cfg)
+        self.assertTrue(d.allowed(env,self.cfg))
+        self.assertTrue(d.allowed(dict(self.env,GITHUB_JOB='timed'),self.cfg))
+        with self.assertRaises(j.Hold):
+            d.allowed(dict(self.env,GITHUB_JOB='timed',SCHEDULE=d.FOLLOW_UP),self.cfg)
+
+    def test_timer_does_not_skip_ahead_or_roll_forward(self):
+        self.reserved()
+        self.clock.return_value=T-H
+        with self.assertRaises(j.Hold):d.ready_at(T)
+        self.clock.side_effect=[T-dt.timedelta(seconds=80),T]
+        self.assertTrue(d.ready_at(T))
+        self.sleep.assert_called_once_with(80)
+        self.clock.side_effect=None
+        self.clock.return_value=T+H/2
+        self.assertFalse(d.ready_at(T))
+        d.execute(self.journal,lambda:self.host,True,target=T)
+        self.journal.reserve.assert_not_called()
+        self.host.submit.assert_not_called()
+        for target in (T+H,T+dt.timedelta(minutes=5),T.replace(second=1)):
+            with self.assertRaises(j.Hold):d.appointment(dict(self.cfg,appointment=target.isoformat()))
+
+    def test_timer_claims_only_matching_window(self):
+        self.reserved()
+        d.execute(self.journal,lambda:self.host,True,target=T)
+        self.host.submit.assert_called_once()
+        self.push.assert_called_once_with('online')
+        self.journal.inspect.return_value=([dict(self.entry,body=j.RUNNING+'d'*64),self.base],('done','d'*64))
+        d.report_window(self.journal,reserved=True)
+        self.push.assert_called_once_with('online')
+        self.assertIn('push_report_'+j.slot(T),self.notes)
+
+    def test_timer_observes_a_competing_client_and_reports_once(self):
+        self.reserved()
+        for owner in (False,True):
+            self.notes.clear()
+            self.push.reset_mock()
+            rows=[row(2,T-dt.timedelta(seconds=10),owner=owner)]+self.start
+            self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[],T)
+            d.execute(self.journal,lambda:self.host,True,target=T)
+            d.report_window(self.journal,reserved=True)
+            d.report_window(self.journal)
+            self.push.assert_called_once()
+            self.assertIn('용량 부족',self.push.call_args.kwargs['detail'])
+            self.assertIn('00:48:50',self.push.call_args.kwargs['detail'])
+        self.host.submit.assert_not_called()
+        self.journal.reserve.assert_not_called()
+
+    def test_timer_reads_busy_until_settled(self):
+        self.reserved()
+        pending=([self.entry,self.base],('busy',None))
+        final=([row(2,T,j.THROTTLE),self.base],('wait',None))
+        self.journal.inspect.side_effect=[pending,pending,final]
+        d.report_window(self.journal,reserved=True)
+        self.assertEqual(self.sleep.call_count,2)
+        self.assertIn('속도 제한',self.push.call_args.kwargs['detail'])
+        self.host.submit.assert_not_called()
+
+    def test_timer_no_false_success_on_missing_receipt(self):
+        self.reserved()
+        self.clock.return_value=T-H
+        d.report_window(self.journal,reserved=True)
+        self.clock.return_value=T
+        d.report_window(self.journal)
+        self.push.assert_not_called()
+        d.report_window(self.journal,reserved=True)
+        self.assertIn('기록이 없습니다',self.push.call_args.kwargs['detail'])
+        self.journal.reserve.assert_not_called()
+
+    def test_timer_only_confirms_push_after_acceptance(self):
+        self.reserved()
+        self.journal.inspect.return_value=([row(2,T,j.UNSENT),self.base],('wait',None))
+        self.push.side_effect=TimeoutError()
+        with self.assertRaises(TimeoutError):d.report_window(self.journal,reserved=True)
+        self.assertFalse(self.notes)
+        self.push.side_effect=None
+        d.report_window(self.journal)
+        self.assertIn('push_report_'+j.slot(T),self.notes)
+        self.assertNotIn('push_online',self.notes)
+        self.assertEqual(self.push.call_count,2)
+
+    def test_appointment_uses_only_safe_messages(self):
+        self.reserved()
+        for code,state,part in [(j.ACCEPTED+'c'*64,'open','생성 접수'),(j.PENDING,'open','미확인'),
+                                (j.INTERRUPTED,'closed','조회 중단'),(j.UNSENT,'closed','신청하지')]:
+            self.notes.clear()
+            self.journal.inspect.return_value=([row(2,T,code,state),self.base],('wait',None))
+            d.report_window(self.journal,reserved=True)
+            detail=self.push.call_args.kwargs['detail']
+            self.assertIn(part,detail)
+            self.assertNotIn(code,detail)
+            self.assertNotIn('example',detail)
+        self.host.submit.assert_not_called()
+
+    def test_timer_end_to_end_capacity_response(self):
+        env=self.reserved()
+        self.host.submit.side_effect=oci.exceptions.ServiceError(500,'InternalError',{},'Out of host capacity')
+        self.journal.inspect.side_effect=[(self.start,('claim',j.slot(T))),
+                                         ([row(2,T),self.base],('wait',None))]
+        with patch.dict(os.environ,dict(env,PROFILE=json.dumps(self.cfg),SIGNING_KEY='placeholder',
+                        PRINCIPAL='{}',PHONE_TOPIC='e'*28,LEDGER_ACCESS='test')),\
+                patch.object(d,'Host',return_value=self.host),patch.object(d,'Ledger',return_value=self.journal):
+            self.assertEqual(d.run(),'normal')
+        self.host.submit.assert_called_once()
+        self.journal.validate.assert_called_once()
+        self.journal.record.assert_called_once_with(self.entry,j.EMPTY,'closed')
+        self.assertIn('용량 부족',self.push.call_args.kwargs['detail'])
+
     def test_follow_up_schedule_and_permissions(self):
         flow=(Path(__file__).parent/'.github/workflows/deploy.yml').read_text(encoding='utf8')
         self.assertEqual([s.strip() for s in flow.splitlines() if '- cron:' in s],
