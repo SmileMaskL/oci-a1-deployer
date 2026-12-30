@@ -1,4 +1,4 @@
-"""Provision one small Ampere A1 VM in the existing Osaka home network."""
+"""Provision one small Arm or AMD VM in the existing Osaka home network."""
 import ipaddress
 import os
 import re
@@ -9,6 +9,25 @@ from ledger import check, digest
 
 REGION = 'ap-osaka-1'
 SHAPE = 'VM.Standard.A1.Flex'
+
+
+MICRO = 'VM.Standard.E2.1.Micro'
+
+
+def target(key):
+    check(isinstance(key, str) and re.fullmatch(r'v5-[1-9][0-9]{0,11}', key))
+    return MICRO if int(key[3:]) % 2 else SHAPE
+
+
+def matches(vm, shape, *, request=False):
+    if shape not in (SHAPE, MICRO) or vm.shape != shape:
+        return False
+    size = vm.shape_config
+    if shape == MICRO and request:
+        return size is None  # fixed shape, never request a flexible SKU
+    if shape == MICRO and size is None:
+        return True  # fixed shape may omit configuration on readback
+    return bool(size and size.ocpus == 1 and size.memory_in_gbs == (6 if shape == SHAPE else 1))
 
 
 def pages(fn, *args, **kw):
@@ -98,18 +117,19 @@ class Host:
               == rule.tcp_options.destination_port_range.max == 22)
         return sub.id
 
-    def plan(self, sid):
+    def plan(self, sid, shape=SHAPE):
+        check(shape in (SHAPE, MICRO))
         keys = self.c
         check(digest(keys['ssh']) == keys['ssh_digest'] and digest(keys['init']) == keys['init_digest'])
         imgs = pages(self.vm.list_images, self.root, operating_system='Canonical Ubuntu',
-                     operating_system_version='24.04', shape=SHAPE, sort_by='TIMECREATED', sort_order='DESC')
+                     operating_system_version='24.04', shape=shape, sort_by='TIMECREATED', sort_order='DESC')
         suitable = [i for i in imgs if i.compartment_id is None and i.lifecycle_state == 'AVAILABLE'
-                    and i.display_name.startswith('Canonical-Ubuntu-24.04-') and 'aarch64' in i.display_name.lower()]
+                    and i.display_name.startswith('Canonical-Ubuntu-24.04-') and (('aarch64' in i.display_name.lower()) == (shape == SHAPE))]
         check(suitable and suitable[0].id)
         m = oci.core.models
         return m.LaunchInstanceDetails(availability_domain=self.ad, compartment_id=self.root,
-            display_name=keys['name'], shape=SHAPE,
-            shape_config=m.LaunchInstanceShapeConfigDetails(ocpus=1, memory_in_gbs=6),
+            display_name=keys['name'], shape=shape,
+            **({'shape_config': m.LaunchInstanceShapeConfigDetails(ocpus=1, memory_in_gbs=6)} if shape == SHAPE else {}),
             source_details=m.InstanceSourceViaImageDetails(image_id=suitable[0].id,
                         boot_volume_size_in_gbs=50, boot_volume_vpus_per_gb=10),
             create_vnic_details=m.CreateVnicDetails(subnet_id=sid, private_ip=keys['ip'],
@@ -117,30 +137,29 @@ class Host:
             instance_options=m.InstanceOptions(are_legacy_imds_endpoints_disabled=True),
             metadata={'ssh_authorized_keys': keys['ssh'], 'user_data': keys['init']})
 
-    def validate(self, vm, sid):
+    def validate(self, vm, sid, shape=SHAPE):
         disk, nic = vm.source_details, vm.create_vnic_details
-        check(vm.shape == SHAPE and vm.display_name == self.c['name'] and vm.compartment_id == self.root
-              and vm.availability_domain == self.ad and vm.shape_config.ocpus == 1
-              and vm.shape_config.memory_in_gbs == 6 and disk.source_type == 'image'
+        check(matches(vm, shape, request=True) and vm.display_name == self.c['name'] and vm.compartment_id == self.root
+              and vm.availability_domain == self.ad and disk.source_type == 'image'
               and disk.boot_volume_size_in_gbs == 50 and disk.boot_volume_vpus_per_gb == 10
               and nic.subnet_id == sid and nic.private_ip == self.c['ip'] and nic.assign_public_ip is True
               and nic.assign_ipv6_ip is False and vm.instance_options.are_legacy_imds_endpoints_disabled is True)
 
     def submit(self, vm, key):
-        check(re.fullmatch(r'v5-[1-9][0-9]{0,11}', key))
+        check(matches(vm, target(key), request=True))
         token = digest(self.c['journal'] + '-a1-' + key)
         instance = self.vm.launch_instance(vm, opc_retry_token=token, retry_strategy=self.no_retry).data
-        check(instance.id and instance.shape == SHAPE and instance.compartment_id == self.root)
+        check(instance.id and instance.shape == target(key) and instance.compartment_id == self.root)
         return digest(instance.id)
 
-    def online(self, expected):
+    def online(self, expected, number):
+        shape = target(f"v5-{number}")
         hosts = [v for v in pages(self.vm.list_instances, self.root) if v.lifecycle_state != 'TERMINATED']
         if not hosts:
             return False
         check(len(hosts) == 1)
         vm = hosts[0]
-        check(digest(vm.id) == expected and vm.shape == SHAPE and vm.compartment_id == self.root
-              and vm.display_name == self.c['name'] and vm.shape_config.ocpus == 1
-              and vm.shape_config.memory_in_gbs == 6)
+        check(digest(vm.id) == expected and matches(vm, shape) and vm.compartment_id == self.root
+              and vm.display_name == self.c['name'] and vm.availability_domain == self.ad)
         check(vm.lifecycle_state in ('PROVISIONING', 'STARTING', 'RUNNING'))
         return vm.lifecycle_state == 'RUNNING'

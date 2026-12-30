@@ -636,3 +636,83 @@ class Offline(TestCase):
             setattr(k,a,val)
             with self.assertRaises(j.Hold):host.validate(vm,'network')
             setattr(k,a,original)
+
+
+    def test_external_tick_is_not_a_reserved_window(self):
+        env = dict(self.env, GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_JOB='inspect',
+                   PURPOSE='heartbeat', SCHEDULE='')
+        self.assertTrue(d.allowed(env,self.cfg))
+        for change in (dict(PURPOSE='launch'),dict(AUTO='validate'),dict(NOTIFY='private'),
+                       dict(GITHUB_ACTOR_ID='9'),dict(GITHUB_JOB='timed'),dict(SCHEDULE=d.SCHEDULE),
+                       dict(GITHUB_REF='refs/heads/other'),dict(GITHUB_RUN_ATTEMPT='2')):
+            with self.assertRaises(j.Hold):
+                d.allowed(dict(env,**change),self.cfg)
+        env.update(PROFILE=json.dumps(self.cfg), PHONE_TOPIC='a'*28, LEDGER_ACCESS='example',
+                   PRINCIPAL='{}',SIGNING_KEY='example')
+        with patch.dict(os.environ,env), patch.object(d,'Ledger',return_value=self.journal), \
+             patch.object(d,'Host',return_value=self.host),patch.object(d,'appointment',side_effect=AssertionError):
+            d.run()
+        self.host.submit.assert_called_once()
+        self.push.assert_called_once_with('online')
+
+    def test_plan_validation_covers_both_never_launches(self):
+        self.call(False)
+        self.assertEqual([call.args[1] for call in self.host.plan.call_args_list],[m.SHAPE,m.MICRO])
+        self.host.submit.assert_not_called()
+        self.journal.reserve.assert_not_called()
+
+    def test_five_minute_external_and_native_race(self):
+        env=dict(self.env,GITHUB_EVENT_NAME='workflow_dispatch',PURPOSE='heartbeat',SCHEDULE='')
+        self.host.submit.side_effect=oci.exceptions.ServiceError(500,'InternalError',{},j.EMPTY)
+        closed=dict(self.entry,state='closed',body=j.EMPTY,closed_at=T.isoformat())
+        self.journal.inspect.side_effect=[(self.start, ('claim','v5-2')),([closed,self.base],('wait',None))]
+        self.call(d.allowed(env,self.cfg))
+        self.call(d.allowed(self.env,self.cfg))
+        self.host.submit.assert_called_once()
+        self.push.assert_not_called()
+        self.assertEqual(j.next_eligible([closed]),T+dt.timedelta(minutes=5))
+        self.assertEqual(m.target(j.claim_key([closed])),m.MICRO)
+
+    def test_fixed_micro_has_no_custom_size(self):
+        host=m.Host.__new__(m.Host)
+        host.c=dict(ssh='test',ssh_digest=j.digest('test'),init='a',init_digest=j.digest('a'),
+                    name='demo',ip='192.0.2.3',journal='demo/private')
+        host.root,host.ad,host.vm,host.no_retry='test','ad',Mock(),oci.retry.NoneRetryStrategy()
+        base=Obj(compartment_id=None,lifecycle_state='AVAILABLE',display_name='Canonical-Ubuntu-24.04-amd64',id='x')
+        arm=Obj(**(vars(base)|dict(display_name='Canonical-Ubuntu-24.04-aarch64',id='arm')))
+        with patch.object(m,'pages',return_value=[arm,base]) as q:
+            vm=host.plan('net',m.MICRO)
+            self.assertEqual(q.call_args.kwargs['shape'],m.MICRO)
+            self.assertIsNone(vm.shape_config)
+            self.assertEqual(vm.source_details.image_id,'x')
+            self.assertEqual(vm.source_details.boot_volume_size_in_gbs,50)
+            host.validate(vm,'net',m.MICRO)
+            with self.assertRaises(j.Hold):host.validate(vm,'net',m.SHAPE)
+            with self.assertRaises(j.Hold):host.plan('net','another')
+            with self.assertRaises(j.Hold):host.submit(vm,'v5-2')
+            host.vm.launch_instance.assert_not_called()
+            host.vm.launch_instance.return_value=Obj(data=Obj(id='vm',shape=m.MICRO,compartment_id='test'))
+            self.assertEqual(host.submit(vm,'v5-3'),j.digest('vm'))
+            vm.shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(ocpus=1,memory_in_gbs=1)
+            with self.assertRaises(j.Hold):host.validate(vm,'net',m.MICRO)
+            q.return_value=[arm]
+            with self.assertRaises(j.Hold):host.plan('net',m.MICRO)
+
+    def test_both_running_receipts_bound_to_claim(self):
+        host=m.Host.__new__(m.Host)
+        host.c,host.root,host.ad,host.vm={'name':'demo'},'test','ad',Mock()
+        for num,shape,size in ((25,m.MICRO,1),(26,m.SHAPE,6)):
+            server=Obj(id='x',shape=shape,shape_config=Obj(ocpus=1,memory_in_gbs=size),display_name='demo',
+                       availability_domain='ad',lifecycle_state='RUNNING',compartment_id='test')
+            with patch.object(m,'pages',return_value=[server]):
+                self.assertTrue(host.online(j.digest('x'),num))
+                with self.assertRaises(j.Hold):host.online(j.digest('x'),num+1)
+                with self.assertRaises(j.Hold):host.online(j.digest('y'),num)
+                server.shape_config.memory_in_gbs=12
+                with self.assertRaises(j.Hold):host.online(j.digest('x'),num)
+
+    def test_explicit_launch_selection(self):
+        for n in range(1000,1300):
+            self.assertEqual(m.target('v5-'+str(n)),m.SHAPE if n%2==0 else m.MICRO)
+        for slot in ('','v5-0','v5-02','v5-22x',None):
+            with self.assertRaises(j.Hold):m.target(slot)

@@ -13,7 +13,7 @@ import oci
 
 from ledger import (Ledger, check, stamp, now, slot, ZONE, NoRedirect, HISTORY, ACCEPTED, RUNNING,
                     EMPTY, THROTTLE, UNSENT, INTERRUPTED, PENDING, brief_wait, signature)
-from machine import Host
+from machine import Host, SHAPE, MICRO, target as shape_for
 
 SCHEDULE = '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
 
@@ -32,6 +32,10 @@ def allowed(env, cfg):
     check(job in ('inspect','timed'))
     if event == 'workflow_dispatch':
         purpose = env.get('PURPOSE') or 'validate'
+        if purpose == 'heartbeat':
+            check(job == 'inspect' and not env.get('SCHEDULE') and env['AUTO'] == 'single'
+                  and env.get('NOTIFY') == 'mobile')
+            return True
         check(purpose in ('validate','appointment'))
         if job == 'inspect':
             if purpose == 'appointment':
@@ -63,17 +67,17 @@ def ready_at(t):
 
 def push(kind, *, detail=''):
     message = {
-        'online': 'A1 서버 가동 확인. 추가 신청을 중단했습니다. 첫 연결 전 서버 지문을 확인하세요.',
-        'schedule': 'A1 예약이 장기 미활동으로 중지될 수 있습니다. GitHub에서 예약 상태를 확인하세요.',
-        'expiry': 'A1 자동 신청 권한 만료까지 7일 이내입니다. 계속 사용하려면 인증과 무료 조건을 확인하세요.',
-        'hold': 'A1 자동 신청이 보류됐습니다. 기존 신청과 계정 상태를 확인하세요. 수동으로 반복하지 마세요.',
+        'online': 'Oracle 서버 가동 확인. 추가 신청을 중단했습니다. 첫 연결 전 서버 지문을 확인하세요.',
+        'schedule': 'Oracle 예약이 장기 미활동으로 중지될 수 있습니다. GitHub에서 예약 상태를 확인하세요.',
+        'expiry': 'Oracle 자동 신청 권한 만료까지 7일 이내입니다. 계속 사용하려면 인증과 무료 조건을 확인하세요.',
+        'hold': 'Oracle 자동 신청이 보류됐습니다. 기존 신청과 계정 상태를 확인하세요. 수동으로 반복하지 마세요.',
         'report': detail
     }[kind]
     check(message)
     topic = os.environ['PHONE_TOPIC']
     check(re.fullmatch('[a-z2-9]{28}', topic))
     req = urllib.request.Request('https://ntfy.sh/' + topic, method='POST',
-        data=message.encode(), headers={'Title':'A1 monitor','Content-Type':'text/plain; charset=utf-8'})
+        data=message.encode(), headers={'Title':'OCI monitor','Content-Type':'text/plain; charset=utf-8'})
     with urllib.request.build_opener(NoRedirect).open(req,timeout=12) as res:
         data = json.load(res)
         check(res.status == 200 and data['event']=='message' and data['topic']==topic and data['id'])
@@ -162,7 +166,7 @@ def observe(journal, host, row, expected, *, fresh=False):
     for delay in ((0, 10, 10, 10, 15, 15) if fresh else (0,)):
         if delay:
             time.sleep(delay)
-        if host.online(expected):
+        if host.online(expected, row['number']):
             break
     else:
         if not fresh and now() - stamp(row['created_at']) >= dt.timedelta(minutes=30):
@@ -188,12 +192,13 @@ def execute(journal, factory, scheduled, *, target=None):
         check(mode not in ('busy',))
         host = factory()
         if mode in ('done', 'check'):
-            online = host.online(key)
+            online = host.online(key, rows[0]['number'])
             check(mode == 'check' or online)
         else:
             sid = host.inventory()
-            vm = host.plan(sid)
-            host.validate(vm, sid)
+            for shape in (SHAPE, MICRO):
+                vm = host.plan(sid, shape)
+                host.validate(vm, sid, shape)
             check(host.inventory() == sid)
         return 'normal'
     if mode == 'wait':
@@ -212,7 +217,7 @@ def execute(journal, factory, scheduled, *, target=None):
     if mode in ('done', 'check') and journal.noted(rows[0], 'push_online'):
         return 'normal'
     if mode == 'done':
-        check(factory().online(key))
+        check(factory().online(key, rows[0]['number']))
         return notify(journal, rows[0], 'online')
     if mode == 'check':
         return observe(journal, factory(), rows[0], key)
@@ -223,8 +228,9 @@ def execute(journal, factory, scheduled, *, target=None):
     try:
         host = factory()
         sid = host.inventory()
-        vm = host.plan(sid)
-        host.validate(vm, sid)
+        shape = shape_for(key)
+        vm = host.plan(sid, shape)
+        host.validate(vm, sid, shape)
         check(host.inventory() == sid)
     except Exception as exc:
         # Only this block knows with certainty that launch has not begun.
@@ -256,14 +262,15 @@ def alert_on_loss_of_journal(cfg, env):
     try:
         repo = env['GITHUB_REPOSITORY']
         check(re.fullmatch(r'[\w.-]+/[\w.-]+', repo) and repo.split('/')[0] == cfg['owner'])
+        event = 'workflow_dispatch' if env.get('PURPOSE') == 'heartbeat' else 'schedule'
         url = ('https://api.github.com/repos/' + repo +
-               '/actions/workflows/deploy.yml/runs?branch=main&event=schedule&per_page=10')
+               '/actions/workflows/deploy.yml/runs?branch=main&event=' + event + '&per_page=10')
         with urllib.request.build_opener(NoRedirect).open(url,timeout=8) as response:
             check(response.status == 200 and response.geturl() == url)
             runs = json.load(response)['workflow_runs']
         check(runs and str(runs[0]['id']) == env['GITHUB_RUN_ID'])
         prior = [r for r in runs[1:] if r['head_sha'] == cfg['release'] and
-                 r['event'] == 'schedule' and r['status'] == 'completed']
+                 r['event'] == event and r['status'] == 'completed']
         if prior and prior[0]['conclusion'] == 'failure':
             return
     except Exception:
@@ -283,7 +290,7 @@ def run():
     identity = json.loads(os.environ.pop('PRINCIPAL'))
     signing_key = os.environ.pop('SIGNING_KEY')
     try:
-        reserved = scheduled and os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+        reserved = scheduled and os.environ.get('PURPOSE') == 'appointment' and os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
         target = appointment(cfg) if reserved else None
         if reserved and not ready_at(target):
             report_window(journal, reserved=True)
@@ -298,7 +305,7 @@ def run():
                 journal.verify_repo()
                 row = journal.api(HISTORY)[0]
             except Exception:
-                if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch':
+                if reserved:
                     push('hold')
                 else:
                     alert_on_loss_of_journal(cfg, os.environ)
