@@ -199,7 +199,7 @@ class Offline(TestCase):
     def test_follow_up_schedule_and_permissions(self):
         flow=(Path(__file__).parent/'.github/workflows/deploy.yml').read_text(encoding='utf8')
         self.assertEqual([s.strip() for s in flow.splitlines() if '- cron:' in s],
-                         ["- cron: '"+cron+"'" for cron in (d.SCHEDULE,d.FOLLOW_UP)])
+                         ["- cron: '"+cron+"'" for cron in (d.SCHEDULE,d.FOLLOW_UP,d.LATE_CHECK)])
         self.assertIn('group: single-host',flow)
         self.assertIn('cancel-in-progress: false',flow)
         self.assertIn('runs-on: ubuntu-24.04',flow)
@@ -218,6 +218,7 @@ class Offline(TestCase):
             return sorted(((int(h)+9)%24,int(minute)) for h in utc.split(','))
         self.assertEqual(hours(d.SCHEDULE),[(h,49) for h in range(0,24,2)])
         self.assertEqual(hours(d.FOLLOW_UP),[(h,19) for h in range(1,24,2)])
+        self.assertEqual(hours(d.LATE_CHECK),[(h,47) for h in range(1,24,2)])
         rows=self.start
         for i in range(12):
             t=T+2*i*H
@@ -227,6 +228,41 @@ class Offline(TestCase):
             rows=[row(i+2,t,owner=i%2==0)]+rows
             self.assertEqual(j.decision(self.cfg,rows,[],backup),('wait',None))
         self.assertEqual(len(rows)-1,12)
+
+    def test_late_check_all_slots_and_no_timer(self):
+        self.assertTrue(d.allowed(dict(self.env,SCHEDULE=d.LATE_CHECK),self.cfg))
+        with self.assertRaises(j.Hold):
+            d.allowed(dict(self.env,GITHUB_JOB='timed',SCHEDULE=d.LATE_CHECK),self.cfg)
+        for i in range(12):
+            t=T+2*i*H
+            for minutes, expected in [(0,False),(30,False),(57,False),(58,True),(70,True),(78,False),(120,False)]:
+                moment=(t+dt.timedelta(minutes=minutes)).astimezone(dt.timezone.utc)
+                self.assertEqual(d.follow_up_due(moment,j.slot(moment),d.LATE_CHECK),expected)
+
+    def test_late_check_respects_cooldown_and_claims_only_missing_slot(self):
+        os.environ['SCHEDULE']=d.LATE_CHECK
+        at=T+2*H+dt.timedelta(minutes=58)
+        self.clock.return_value=at
+        rows=[row(2,T+H/2)]+self.start
+        self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[],at)
+        self.journal.reserve.return_value=row(3,at,j.PENDING,'open')
+        self.call()
+        self.journal.reserve.assert_called_once_with(rows,j.slot(at))
+        self.host.submit.assert_called_once()
+        self.push.assert_called_once_with('online')
+
+    def test_late_check_does_not_duplicate_or_shorten_backoff(self):
+        os.environ['SCHEDULE']=d.LATE_CHECK
+        at=T+2*H+dt.timedelta(minutes=58)
+        self.clock.return_value=at
+        for owner in (True,False):
+            for rows in ([row(2,T+2*H,owner=owner)]+self.start,
+                         [row(3,T,j.THROTTLE,owner=owner),row(2,T-2*H,j.THROTTLE)]+self.start):
+                self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[],at)
+                self.call()
+        self.journal.reserve.assert_not_called()
+        self.host.submit.assert_not_called()
+        self.push.assert_not_called()
 
     def test_missed_primary_falls_back_once(self):
         os.environ['SCHEDULE']=d.FOLLOW_UP

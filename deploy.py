@@ -17,6 +17,7 @@ from machine import Host
 
 SCHEDULE = '49 1,3,5,7,9,11,13,15,17,19,21,23 * * *'
 FOLLOW_UP = '19 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
+LATE_CHECK = '47 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
 
 
 def allowed(env, cfg):
@@ -40,7 +41,7 @@ def allowed(env, cfg):
             return False
         check(purpose == 'appointment' and env.get('NOTIFY') == 'mobile' and not env.get('SCHEDULE'))
     else:
-        check(event == 'schedule' and env['SCHEDULE'] in (SCHEDULE, FOLLOW_UP))
+        check(event == 'schedule' and env['SCHEDULE'] in (SCHEDULE, FOLLOW_UP, LATE_CHECK))
         check(job == 'inspect' or env['SCHEDULE'] == SCHEDULE)
     check(env['AUTO'] == 'single' and env.get('NOTIFY') in ('private', 'mobile'))
     return True
@@ -63,13 +64,14 @@ def ready_at(t):
     return t <= current < t + dt.timedelta(minutes=30) and slot(t) == slot(current)
 
 
-def follow_up_due(t, key):
+def follow_up_due(t, key, schedule=FOLLOW_UP):
     """A late follow-up cannot claim the beginning of another window."""
     local = t.astimezone(ZONE)
     start = local.replace(hour=local.hour - local.hour % 2, minute=49, second=0, microsecond=0)
     if start > local:
         start -= dt.timedelta(hours=2)
-    return bool(key and slot(start) == slot(local) == key and local >= start + dt.timedelta(minutes=30))
+    after = {FOLLOW_UP: 30, LATE_CHECK: 58}[schedule]
+    return bool(key and slot(start) == slot(local) == key and local >= start + dt.timedelta(minutes=after))
 
 
 def push(kind, *, detail=''):
@@ -218,7 +220,8 @@ def execute(journal, factory, scheduled, *, target=None):
         current = now()
         if not (target <= current < target + dt.timedelta(minutes=30) and key == slot(target) == slot(current)):
             return 'normal'
-    if mode == 'claim' and os.environ.get('SCHEDULE') == FOLLOW_UP and not follow_up_due(now(), key):
+    schedule = os.environ.get('SCHEDULE')
+    if mode == 'claim' and schedule in (FOLLOW_UP, LATE_CHECK) and not follow_up_due(now(), key, schedule):
         return 'normal'
     if mode in ('done', 'check') and journal.noted(rows[0], 'push_online'):
         return 'normal'
