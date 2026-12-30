@@ -22,7 +22,7 @@ def row(n, t, body=j.EMPTY, state='closed', owner=True):
     return dict(number=n,id=900+n,user=actor,body=body,state=state,
                 created_at=t.isoformat(),updated_at=t.isoformat(),
                 closed_at=t.isoformat() if state=='closed' else None,
-                title=('owner ' if owner else 'bot ')+j.slot(t))
+                title=('owner ' if owner else 'bot ')+'v5-'+str(n))
 
 
 class Offline(TestCase):
@@ -42,7 +42,7 @@ class Offline(TestCase):
         self.start = [self.base]
         self.journal=Mock(cfg=self.cfg)
         self.entry=row(2,T,j.PENDING,'open')
-        self.journal.inspect.return_value=self.start, ('claim',j.slot(T))
+        self.journal.inspect.return_value=self.start, ('claim','v5-2')
         self.journal.reserve.return_value=self.entry
         self.journal.record.side_effect=lambda x,b,s:dict(x,body=b,state=s)
         self.notes=set()
@@ -90,9 +90,9 @@ class Offline(TestCase):
             with self.subTest(k=k),self.assertRaises(j.Hold):
                 d.allowed(dict(env,**{k:v}),self.cfg)
         self.assertTrue(d.allowed(env,self.cfg))
-        self.assertTrue(d.allowed(dict(self.env,GITHUB_JOB='timed'),self.cfg))
+        with self.assertRaises(j.Hold):d.allowed(dict(self.env,GITHUB_JOB='timed'),self.cfg)
         with self.assertRaises(j.Hold):
-            d.allowed(dict(self.env,GITHUB_JOB='timed',SCHEDULE=d.FOLLOW_UP),self.cfg)
+            d.allowed(dict(self.env,GITHUB_JOB='timed',SCHEDULE='old'),self.cfg)
 
     def test_timer_does_not_skip_ahead_or_roll_forward(self):
         self.reserved()
@@ -125,7 +125,10 @@ class Offline(TestCase):
         for owner in (False,True):
             self.notes.clear()
             self.push.reset_mock()
-            rows=[row(2,T-dt.timedelta(seconds=10),owner=owner)]+self.start
+            self.cfg['legacy_last']=2
+            held=row(2,T-dt.timedelta(seconds=10),owner=owner)
+            held['title']=self.cfg['prefixes'][int(owner)]+j.slot(T)
+            rows=[held]+self.start
             self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[],T)
             d.execute(self.journal,lambda:self.host,True,target=T)
             d.report_window(self.journal,reserved=True)
@@ -185,7 +188,7 @@ class Offline(TestCase):
     def test_timer_end_to_end_capacity_response(self):
         env=self.reserved()
         self.host.submit.side_effect=oci.exceptions.ServiceError(500,'InternalError',{},'Out of host capacity')
-        self.journal.inspect.side_effect=[(self.start,('claim',j.slot(T))),
+        self.journal.inspect.side_effect=[(self.start,('claim','v5-2')),
                                          ([row(2,T),self.base],('wait',None))]
         with patch.dict(os.environ,dict(env,PROFILE=json.dumps(self.cfg),SIGNING_KEY='placeholder',
                         PRINCIPAL='{}',PHONE_TOPIC='e'*28,LEDGER_ACCESS='test')),\
@@ -196,187 +199,70 @@ class Offline(TestCase):
         self.journal.record.assert_called_once_with(self.entry,j.EMPTY,'closed')
         self.assertIn('용량 부족',self.push.call_args.kwargs['detail'])
 
-    def test_follow_up_schedule_and_permissions(self):
-        flow=(Path(__file__).parent/'.github/workflows/deploy.yml').read_text(encoding='utf8')
-        self.assertEqual([s.strip() for s in flow.splitlines() if '- cron:' in s],
-                         ["- cron: '"+cron+"'" for cron in (d.SCHEDULE,d.FOLLOW_UP,d.LATE_CHECK,*d.RECHECKS)])
-        self.assertIn('group: single-host',flow)
-        self.assertIn('cancel-in-progress: false',flow)
-        self.assertIn('runs-on: ubuntu-24.04',flow)
-        env=dict(self.env,SCHEDULE=d.FOLLOW_UP)
-        self.assertTrue(d.allowed(env,self.cfg))
-        for field,value in dict(GITHUB_RUN_ATTEMPT='2',AUTO='validate',GITHUB_ACTOR_ID='8',
-                                REVIEWED='e'*40,SCHEDULE='19 * * * *').items():
-            with self.subTest(field=field),self.assertRaises(j.Hold):
-                d.allowed(dict(env,**{field:value}),self.cfg)
-        self.assertFalse(d.allowed(dict(env,GITHUB_EVENT_NAME='workflow_dispatch'),self.cfg))
+    def test_one_five_minute_schedule_no_timer(self):
+        text=(Path(__file__).parent/'.github/workflows/deploy.yml').read_text('utf8')
+        self.assertEqual([x.strip() for x in text.splitlines() if '- cron:' in x], ["- cron: '"+d.SCHEDULE+"'"])
+        minutes,*tail=d.SCHEDULE.split()
+        self.assertEqual(tail,['*']*4)
+        self.assertEqual(list(map(int,minutes.split(','))),list(range(2,60,5)))
+        self.assertNotIn('schedule',text.split('  timer:')[1])
+        self.assertIn('cancel-in-progress: false',text)
+        self.assertTrue(d.allowed(self.env,self.cfg))
+        for patch_ in [dict(SCHEDULE='*/2 * * * *'),dict(AUTO='validate'),dict(GITHUB_JOB='timed')]:
+            with self.assertRaises(j.Hold):d.allowed(dict(self.env,**patch_),self.cfg)
 
-    def test_all_follow_ups_share_the_original_window(self):
-        def hours(cron):
-            minute,utc,rest=cron.split(' ',2)
-            self.assertEqual(rest,'* * *')
-            return sorted(((int(h)+9)%24,int(minute)) for h in utc.split(','))
-        self.assertEqual(hours(d.SCHEDULE),[(h,49) for h in range(0,24,2)])
-        self.assertEqual(hours(d.FOLLOW_UP),[(h,19) for h in range(1,24,2)])
-        self.assertEqual(hours(d.LATE_CHECK),[(h,47) for h in range(1,24,2)])
-        rows=self.start
-        for i in range(12):
-            t=T+2*i*H
-            backup=t+H/2
-            self.assertTrue(d.follow_up_due(backup.astimezone(dt.timezone.utc),j.slot(t)))
-            self.assertEqual(j.decision(self.cfg,rows,[],t),('claim',j.slot(t)))
-            rows=[row(i+2,t,owner=i%2==0)]+rows
-            self.assertEqual(j.decision(self.cfg,rows,[],backup),('wait',None))
-        self.assertEqual(len(rows)-1,12)
+    def test_rolling_day_and_midnight(self):
+        history=self.start
+        for i in range(290):
+            t=T+i*dt.timedelta(minutes=5)
+            self.assertEqual(j.decision(self.cfg,history,[],t),('claim','v5-'+str(i+2)))
+            history=[row(i+2,t)]+history[:15]
+            self.assertEqual(j.decision(self.cfg,history,[],t+dt.timedelta(seconds=299)),('wait',None))
+        self.assertEqual(j.decision(self.cfg,history,[],t+24*H),('claim','v5-292'))
 
-    def test_late_check_all_slots_and_no_timer(self):
-        self.assertTrue(d.allowed(dict(self.env,SCHEDULE=d.LATE_CHECK),self.cfg))
-        with self.assertRaises(j.Hold):
-            d.allowed(dict(self.env,GITHUB_JOB='timed',SCHEDULE=d.LATE_CHECK),self.cfg)
-        for i in range(12):
-            t=T+2*i*H
-            for minutes, expected in [(0,False),(30,False),(57,False),(58,True),(70,True),(78,False),(120,False)]:
-                moment=(t+dt.timedelta(minutes=minutes)).astimezone(dt.timezone.utc)
-                self.assertEqual(d.follow_up_due(moment,j.slot(moment),d.LATE_CHECK),expected)
+    def test_legacy_receipt_only_before_cutover(self):
+        legacy=dict(self.cfg,legacy_last=2)
+        for owner in (False,True):
+            receipt=row(2,T,owner=owner)
+            receipt['title']=self.cfg['prefixes'][int(owner)]+j.slot(T)
+            self.assertEqual(j.decision(legacy,[receipt]+self.start,[],T+H),('claim','v5-3'))
+            with self.assertRaises(j.Hold):j.decision(self.cfg,[receipt]+self.start,[],T+H)
+        with self.assertRaises(j.Hold):j.decision(legacy,self.start,[],T)
+        with self.assertRaises(j.Hold):j.decision(self.cfg,[row(2,T,owner=False)]+self.start,[],T)
 
-    def test_late_check_respects_cooldown_and_claims_only_missing_slot(self):
-        os.environ['SCHEDULE']=d.LATE_CHECK
-        at=T+2*H+dt.timedelta(minutes=58)
-        self.clock.return_value=at
-        rows=[row(2,T+H/2)]+self.start
-        self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[],at)
-        self.journal.reserve.return_value=row(3,at,j.PENDING,'open')
-        self.call()
-        self.journal.reserve.assert_called_once_with(rows,j.slot(at))
-        self.host.submit.assert_called_once()
-        self.push.assert_called_once_with('online')
+    def test_competing_unused_receipt_cannot_hide_success_or_rate_limit(self):
+        spare=row(3,T,j.UNSENT)|dict(title='owner v5-2')
+        for outcome,mode in ((j.ACCEPTED,'check'),(j.RUNNING,'done')):
+            receipt=row(2,T,outcome+'0'*64,'open')
+            sequence=[spare,receipt]+self.start
+            self.assertEqual(j.decision(self.cfg,sequence,[receipt],T+H),(mode,'0'*64))
+            self.assertEqual(j.active_rows(sequence)[0],receipt)
+            with self.assertRaises(j.Hold):j.decision(self.cfg,sequence,[],T)
+            with self.assertRaises(j.Hold):j.decision(self.cfg,[dict(spare,body=j.EMPTY),receipt]+self.start,[receipt],T+H)
+        slow=[spare,row(2,T,j.THROTTLE)]+self.start
+        self.assertEqual(j.decision(self.cfg,slow,[],T+H),('wait',None))
+        self.assertEqual(j.decision(self.cfg,slow,[],T+2*H),('claim','v5-4'))
 
-    def test_late_check_does_not_duplicate_or_shorten_backoff(self):
-        os.environ['SCHEDULE']=d.LATE_CHECK
-        at=T+2*H+dt.timedelta(minutes=58)
-        self.clock.return_value=at
-        for owner in (True,False):
-            for rows in ([row(2,T+2*H,owner=owner)]+self.start,
-                         [row(3,T,j.THROTTLE,owner=owner),row(2,T-2*H,j.THROTTLE)]+self.start):
-                self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[],at)
-                self.call()
+    def test_cooldown_never_connects_or_reports_capacity(self):
+        for mode in ('busy','wait'):
+            self.journal.inspect.return_value=([row(2,T)]+self.start,(mode,None))
+            d.execute(self.journal,Mock(side_effect=AssertionError()),True)
         self.journal.reserve.assert_not_called()
-        self.host.submit.assert_not_called()
+        d.notify(self.journal,self.base,'empty')
+        self.journal.note.assert_not_called()
         self.push.assert_not_called()
 
-    def test_missed_primary_falls_back_once(self):
-        os.environ['SCHEDULE']=d.FOLLOW_UP
-        self.clock.return_value=T+H/2
-        self.journal.inspect.return_value=self.start,j.decision(self.cfg,self.start,[],T+H/2)
-        self.journal.reserve.return_value=row(2,T+H/2,j.PENDING,'open')
-        self.call()
-        self.journal.reserve.assert_called_once_with(self.start,j.slot(T))
-        self.host.submit.assert_called_once()
-        self.push.assert_called_once_with('online')
-
-    def test_follow_up_never_repeats_a_client_claim(self):
-        os.environ['SCHEDULE']=d.FOLLOW_UP
-        self.clock.return_value=T+H/2
-        for owner in (True,False):
-            for body in (j.EMPTY,j.THROTTLE):
-                rows=[row(2,T,body,owner=owner)]+self.start
-                self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[],T+H/2)
-                self.call()
-        self.journal.reserve.assert_not_called()
+    def test_throttled_before_first_inventory(self):
+        make=Mock(side_effect=oci.exceptions.ServiceError(429,'TooManyRequests',{},'slow'))
+        d.execute(self.journal,make,True)
+        self.journal.record.assert_called_once_with(self.entry,j.THROTTLE,'closed')
         self.host.submit.assert_not_called()
-        self.push.assert_not_called()
 
-    def test_delayed_follow_up_cannot_preempt_next_primary(self):
-        os.environ['SCHEDULE']=d.FOLLOW_UP
-        for t in (T,T+H/2-dt.timedelta(seconds=1),T+2*H-dt.timedelta(minutes=32),T+2*H):
-            self.clock.return_value=t
-            self.journal.inspect.return_value=self.start,('claim',j.slot(t))
-            self.call()
-        self.journal.reserve.assert_not_called()
-        self.host.submit.assert_not_called()
-        self.assertFalse(d.follow_up_due(T.replace(hour=0,minute=0),None))
-        self.assertFalse(d.follow_up_due(T+H/2,j.slot(T+2*H)))
-
-    def test_cadence_including_local_midnight(self):
-        moments=[]
-        for expr in (d.SCHEDULE,d.FOLLOW_UP,d.LATE_CHECK,*d.RECHECKS):
-            mins,hours,rest=expr.split(' ',2)
-            self.assertEqual(rest,'* * *')
-            for h in (range(24) if hours=='*' else map(int,hours.split(','))):
-                moments.extend(((h+9)%24)*60+m for m in map(int,mins.split(',')))
-        self.assertEqual(len(moments),96)
-        moments.sort()
-        gaps=[b-a for a,b in zip(moments,moments[1:]+[moments[0]+1440])]
-        self.assertEqual((min(gaps),max(gaps)),(13,17))
-        rows=self.start
-        sent=[]
-        for m in moments:
-            t=T.replace(minute=0)+dt.timedelta(minutes=m)
-            if j.decision(self.cfg,rows,[],t)[0]=='claim':
-                sent.append(t)
-                rows=[dict(row(len(rows)+1,t,owner=m%2==1),
-                           closed_at=(t+dt.timedelta(seconds=20)).isoformat())]+rows[:15]
-        self.assertTrue(0<len(sent)<=12)
-        self.assertTrue(all(y-x>=2*H+dt.timedelta(seconds=20) for x,y in zip(sent,sent[1:])))
-
-    def test_rechecks_cannot_release_timers_or_replace_approval(self):
-        for schedule in d.RECHECKS:
-            env=dict(self.env,SCHEDULE=schedule)
-            self.assertTrue(d.allowed(env,self.cfg))
-            for kv in [dict(GITHUB_JOB='timed'),dict(GITHUB_ACTOR_ID='19'),dict(AUTO='off'),
-                       dict(GITHUB_RUN_ATTEMPT='2'),dict(REVIEWED='d'*40)]:
-                with self.assertRaises(j.Hold):
-                    d.allowed(dict(env,**kv),self.cfg)
-
-    def test_cooldown_and_busy_rechecks_do_not_contact_cloud(self):
-        factory=Mock()
-        for schedule in d.RECHECKS:
-            os.environ['SCHEDULE']=schedule
-            for owner in (True,False):
-                at=T+H/2
-                for prev in [row(2,T,owner=owner),row(2,at,j.PENDING,'open',owner)]:
-                    rows=[prev]+self.start
-                    self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[prev] if prev['state']=='open' else [],at)
-                    self.clock.return_value=at
-                    d.execute(self.journal,factory,True)
-        self.journal.reserve.assert_not_called()
-        factory.assert_not_called()
-
-    def test_recheck_recovers_partial_hour_but_skips_boundary(self):
-        os.environ['SCHEDULE']=d.INTERVAL
-        for t in (T.replace(minute=0), T+dt.timedelta(minutes=77),T+2*H):
-            self.clock.return_value=t
-            self.call()
-        self.host.submit.assert_not_called()
-        t=T+dt.timedelta(minutes=15)
-        self.clock.return_value=t
-        self.journal.reserve.return_value=row(2,t,j.PENDING,'open')
-        self.call()
-        self.journal.reserve.assert_called_once_with(self.start,j.slot(t))
-        self.host.submit.assert_called_once()
-
-    def test_two_hours_start_at_confirmation_not_first_contact(self):
-        primary=T+14*H
-        close=primary-dt.timedelta(seconds=15)
-        rows=[dict(row(2,close-dt.timedelta(seconds=21)),closed_at=close.isoformat())]+self.start
-        for t in (primary,primary+H/2,close+2*H-dt.timedelta(seconds=1)):
-            self.assertEqual(j.decision(self.cfg,rows,[],t),('wait',None))
-        for t in (close+2*H,primary+2*H):
-            self.assertEqual(j.decision(self.cfg,rows,[],t),('claim',j.slot(primary+2*H)))
-
-    def test_shared_day(self):
-        rows=self.start
-        for i in range(12):
-            t=T+2*H*i
-            self.assertEqual(j.decision(self.cfg,rows,[],t)[0],'claim')
-            rows=[row(i+2,t,owner=i%2==0)]+rows
-            self.assertEqual(j.decision(self.cfg,rows,[],t+dt.timedelta(minutes=1))[0],'wait')
-        self.assertEqual(j.decision(self.cfg,rows,[],T+23*H)[0],'wait')
-
-    def test_end_of_slot_and_midnight(self):
-        self.assertIsNone(j.slot(T.replace(hour=0,minute=15)))
-        self.assertIsNone(j.slot(T.replace(hour=2,minute=8)))
-        self.assertIsNotNone(j.slot(T.replace(hour=2,minute=17)))
+    def test_confirmation_and_legacy_gap(self):
+        for close in (T.replace(hour=0,minute=1),T.replace(hour=2,minute=8),T.replace(hour=23,minute=57)):
+            rows=[dict(row(2,close-dt.timedelta(seconds=21)),closed_at=close.isoformat())]+self.start
+            self.assertEqual(j.decision(self.cfg,rows,[],close+dt.timedelta(seconds=299)),('wait',None))
+            self.assertEqual(j.decision(self.cfg,rows,[],close+dt.timedelta(seconds=300)),('claim','v5-3'))
 
     def test_backoff(self):
         rows=self.start
@@ -390,7 +276,7 @@ class Offline(TestCase):
     def test_close_time(self):
         item=row(2,T)
         item['closed_at']=(T+dt.timedelta(seconds=40)).isoformat()
-        self.assertEqual(j.decision(self.cfg,[item,self.base],[],T+2*H)[0],'wait')
+        self.assertEqual(j.decision(self.cfg,[item,self.base],[],T+dt.timedelta(minutes=5))[0],'wait')
 
     def test_stale_or_missing(self):
         for vals in (dict(user={'id':0,'login':'example'}),dict(number=6),dict(pull_request={}),
@@ -417,7 +303,7 @@ class Offline(TestCase):
         book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
         book.inspect=Mock(return_value=([self.entry]+self.start,('busy',None)))
         book.api=Mock()
-        self.assertIsNone(book.reserve(self.start,j.slot(T)))
+        self.assertIsNone(book.reserve(self.start,'v5-2'))
         book.api.assert_not_called()
         self.journal.reserve.return_value=None
         self.call()
@@ -426,28 +312,28 @@ class Offline(TestCase):
 
     def test_post_loses_race_retires_only_our_unused_claim(self):
         book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
-        book.inspect=Mock(return_value=(self.start,('claim',j.slot(T))))
-        ours=row(3,T,j.PENDING,'open')
+        book.inspect=Mock(return_value=(self.start,('claim','v5-2')))
+        ours=row(3,T,j.PENDING,'open')|dict(title='owner v5-2')
         book.api=Mock(return_value=ours)
         book.record=Mock()
-        self.assertIsNone(book.reserve(self.start,j.slot(T)))
+        self.assertIsNone(book.reserve(self.start,'v5-2'))
         book.record.assert_called_once_with(ours,j.UNSENT,'closed')
 
     def test_competing_claim_seen_before_launch(self):
         book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
-        book.inspect=Mock(return_value=(self.start,('claim',j.slot(T))))
+        book.inspect=Mock(return_value=(self.start,('claim','v5-2')))
         later=row(3,T,j.PENDING,'open',False)
         book.api=Mock(side_effect=[self.entry,[later,self.entry]+self.start])
         book.record=Mock()
-        self.assertIsNone(book.reserve(self.start,j.slot(T)))
+        self.assertIsNone(book.reserve(self.start,'v5-2'))
         book.record.assert_called_once_with(self.entry,j.UNSENT,'closed')
 
     def test_ambiguous_post_never_unlocked_or_retried(self):
         book=j.Ledger(dict(self.cfg,journal='example/private'),'dummy')
-        book.inspect=Mock(return_value=(self.start,('claim',j.slot(T))))
+        book.inspect=Mock(return_value=(self.start,('claim','v5-2')))
         book.api=Mock(side_effect=TimeoutError())
         book.record=Mock()
-        with self.assertRaises(TimeoutError):book.reserve(self.start,j.slot(T))
+        with self.assertRaises(TimeoutError):book.reserve(self.start,'v5-2')
         book.api.assert_called_once()
         book.record.assert_not_called()
 
@@ -490,9 +376,9 @@ class Offline(TestCase):
 
     def test_short_wait_then_recheck(self):
         rows=[row(2,T)]+self.start
-        t=T+2*H-dt.timedelta(seconds=22)
+        t=T+dt.timedelta(minutes=5)-dt.timedelta(seconds=22)
         self.clock.return_value=t
-        self.journal.inspect.side_effect=[(rows, ('wait',None)), (rows, ('claim',j.slot(t)))]
+        self.journal.inspect.side_effect=[(rows, ('wait',None)), (rows, ('claim','v5-3'))]
         self.call()
         self.sleep.assert_called_once_with(23)
         self.assertEqual(self.journal.inspect.call_count,2)
@@ -500,8 +386,8 @@ class Offline(TestCase):
 
     def test_other_client_won_while_waiting(self):
         rows=[row(2,T)]+self.start
-        self.clock.return_value=T+2*H-dt.timedelta(seconds=22)
-        self.journal.inspect.side_effect=[(rows,('wait',None)),([row(3,T+2*H)]+rows,('wait',None))]
+        self.clock.return_value=T+dt.timedelta(minutes=5)-dt.timedelta(seconds=22)
+        self.journal.inspect.side_effect=[(rows,('wait',None)),([row(3,T+dt.timedelta(minutes=5))]+rows,('wait',None))]
         self.call()
         self.sleep.assert_called_once_with(23)
         self.host.submit.assert_not_called()
@@ -510,10 +396,10 @@ class Offline(TestCase):
     def test_no_wait_beyond_limits(self):
         rows=[row(2,T)]+self.start
         self.assertEqual(j.brief_wait(self.cfg,rows,T+H),0)
-        self.assertEqual(j.brief_wait(self.cfg,rows,T+2*H-dt.timedelta(seconds=90)),0)
-        cfg=dict(self.cfg,expires=(T+2*H).isoformat())
-        self.assertEqual(j.brief_wait(cfg,rows,T+2*H-dt.timedelta(seconds=20)),0)
-        self.assertEqual(j.brief_wait(self.cfg,[self.entry]+self.start,T+2*H),0)
+        self.assertEqual(j.brief_wait(self.cfg,rows,T+dt.timedelta(minutes=5)-dt.timedelta(seconds=90)),0)
+        cfg=dict(self.cfg,expires=(T+dt.timedelta(minutes=5)).isoformat())
+        self.assertEqual(j.brief_wait(cfg,rows,T+dt.timedelta(minutes=5)-dt.timedelta(seconds=20)),0)
+        self.assertEqual(j.brief_wait(self.cfg,[self.entry]+self.start,T+dt.timedelta(minutes=5)),0)
 
     def test_wait_obeys_repeated_throttle(self):
         rows=[row(3,T+2*H,j.THROTTLE),row(2,T,j.THROTTLE)]+self.start
@@ -634,7 +520,7 @@ class Offline(TestCase):
         # The private side provides API metadata and issues only. No runner
         # capacity, private jobs, PC service, or workflow dispatch is available.
         cfg=dict(self.cfg,journal='example/private',journal_id=11,revision='a'*40,
-                 flow='owner.yml',guards={'OVERAGE':'BLOCK_OVERAGE'},
+                 flow='owner.yml',guards={'OVERAGE':'BLOCK_OVERAGE','A1_READ_GUARD':'SHARED5_'+'a'*40},
                  messages={'online':'up','push_online':'confirmed'})
         book=j.Ledger(cfg,'dummy')
         details={'private':True,'has_issues':True,'archived':False,'id':11,
@@ -646,7 +532,7 @@ class Offline(TestCase):
             if path=='/git/ref/heads/main':return {'object':{'sha':cfg['revision']}}
             if path=='/actions/workflows/owner.yml':return {'state':'active'}
             if path=='/actions/variables?per_page=100':
-                return {'variables':[{'name':'OVERAGE','value':'BLOCK_OVERAGE'}]}
+                return {'variables':[{'name':k,'value':v} for k,v in cfg['guards'].items()]}
             if path==j.HISTORY:return list(rows)
             if path==j.OPEN:return [x for x in rows if x['state']=='open']
             if path=='/issues':
@@ -676,7 +562,7 @@ class Offline(TestCase):
 
     def test_no_attempt_on_billing_or_workflow_stop(self):
         cfg=dict(self.cfg,journal='example/private',revision='a'*40,
-                 flow='owner.yml',guards={'OVERAGE':'BLOCK_OVERAGE'})
+                 flow='owner.yml',guards={'OVERAGE':'BLOCK_OVERAGE','A1_READ_GUARD':'SHARED5_'+'a'*40})
         book=j.Ledger(cfg,'dummy')
         book.verify_repo=Mock()
         for flow,guard in [('disabled_manually','BLOCK_OVERAGE'),('active','')]:
@@ -740,9 +626,9 @@ class Offline(TestCase):
             vm=host.plan('network')
         host.validate(vm,'network')
         host.vm.launch_instance.return_value=Obj(data=Obj(shape=m.SHAPE,id='machine',compartment_id='test'))
-        host.submit(vm,j.slot(T))
+        host.submit(vm,'v5-2')
         self.assertEqual(host.vm.launch_instance.call_args.kwargs['opc_retry_token'],
-                         j.digest('demo/private-a1-'+j.slot(T)))
+                         j.digest('demo/private-a1-v5-2'))
         self.assertIsInstance(host.vm.launch_instance.call_args.kwargs['retry_strategy'],oci.retry.NoneRetryStrategy)
         for k,a,val in ((vm.shape_config,'memory_in_gbs',12),(vm.shape_config,'ocpus',2),
                         (vm.source_details,'boot_volume_size_in_gbs',100),(vm.create_vnic_details,'assign_ipv6_ip',True)):

@@ -70,25 +70,39 @@ def same(a, b):
                                     and x['updated_at'] == y['updated_at'] for x, y in zip(a, b))
 
 
+def claim_key(rows):
+    # A shared sequence is independent of the clients' clocks and cron delays.
+    return 'v5-' + str(rows[0]['number'] + 1)
+
+
 def next_eligible(rows):
     streak = 0
     for row in rows:
+        if row['body'] in (UNSENT, INTERRUPTED):
+            continue
         if row['body'] != THROTTLE:
             break
         streak += 1
-    delay = (2, 2, 4, 8, 16, 24)[min(streak, 5)]
-    return stamp(rows[0]['closed_at']) + dt.timedelta(hours=delay)
+    delay = dt.timedelta(hours=(0, 2, 4, 8, 16, 24)[min(streak, 5)]) if streak else dt.timedelta(minutes=5)
+    # The competing client's unused reservation can close before the winner.
+    return max(stamp(row['closed_at']) for row in rows) + delay
 
 
 def brief_wait(cfg, rows, t):
-    """Only after a verified wait. Never cross a slot or change the deadline."""
-    if not rows or rows[0]['state'] != 'closed' or not slot(t):
+    if not rows or rows[0]['state'] != 'closed':
         return 0
     wake = next_eligible(rows) + dt.timedelta(seconds=1)
     seconds = (wake - t).total_seconds()
-    if not 0 < seconds <= 90 or wake >= stamp(cfg['expires']) or slot(t) != slot(wake):
+    if not 0 < seconds <= 90 or wake >= stamp(cfg['expires']):
         return 0
-    return seconds if decision(cfg, rows, [], wake) == ('claim', slot(t)) else 0
+    return seconds if decision(cfg, rows, [], wake) == ('claim', claim_key(rows)) else 0
+
+
+def active_rows(rows):
+    # Only an exact, closed, unused duplicate may be above an open receipt.
+    if len(rows) > 1 and rows[1]['state'] == 'open' and rows[0]['state'] == 'closed':
+        return rows[1:]
+    return rows
 
 
 def decision(cfg, rows, opened, t):
@@ -96,8 +110,10 @@ def decision(cfg, rows, opened, t):
     check(isinstance(rows, list) and rows and len(rows) == min(rows[0]['number'], 16))
     top = rows[0]
     check(top['number'] >= len(cfg['anchors']) >= 1)
-    check(same(opened, [top] if top['state'] == 'open' else []))
-    count = 0
+    active = active_rows(rows)[0]
+    check(same(opened, [active] if active['state'] == 'open' else []))
+    legacy = cfg.get('legacy_last', len(cfg['anchors']))
+    check(type(legacy) is int and len(cfg['anchors']) <= legacy <= top['number'])
     last = t
     outcome = None
     for idx, row in enumerate(rows):
@@ -107,18 +123,25 @@ def decision(cfg, rows, opened, t):
         created = stamp(row['created_at'])
         check(created <= last)
         last = created
-        count += int(created.date() == t.astimezone(ZONE).date())
         if num <= len(cfg['anchors']):
             check(row['state'] == 'closed' and mark == cfg['anchors'][num - 1])
             continue
         author = (row['user']['login'], row['user']['id'])
         human = author == (cfg['owner'], cfg['owner_id'])
         check(human or author == ('github-actions[bot]', 41898282))
-        key = slot(created)
-        check(key and row['title'] == cfg['prefixes'][int(human)] + key)
         body = row['body']
+        prefix = cfg['prefixes'][int(human)]
+        spare = (human and num > legacy + 1 and row['state'] == 'closed' and body == UNSENT
+                 and row['title'] == prefix + 'v5-' + str(num - 1))
+        if num <= legacy:
+            key = slot(created)
+            check(key and row['state'] == 'closed' and row['title'] == prefix + key)
+        else:
+            check(human and (row['title'] == prefix + 'v5-' + str(num) or spare))
+        if idx == 0 and active is not top:
+            check(spare)
         if row['state'] == 'open':
-            check(idx == 0 and not row.get('closed_at'))
+            check(row is active and not row.get('closed_at'))
             if body == PENDING:
                 check(t - created < dt.timedelta(minutes=6))
                 outcome = ('busy', None)
@@ -132,11 +155,9 @@ def decision(cfg, rows, opened, t):
             check(body in (EMPTY, THROTTLE, UNSENT if human else INTERRUPTED))
     if outcome:
         return outcome
-    key = slot(t)
-    due = next_eligible(rows)
-    if not key or count >= 12 or t < due or any(top['title'] == p + key for p in cfg['prefixes']):
+    if t < next_eligible(rows):
         return 'wait', None
-    return 'claim', key
+    return 'claim', claim_key(rows)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -196,24 +217,29 @@ class Ledger:
         check(self.api('/actions/workflows/' + c['flow'])['state'] == 'active')
         vars_ = self.api('/actions/variables?per_page=100')
         v = {x['name']: x['value'] for x in vars_['variables']}
+        check(c['guards'].get('A1_READ_GUARD') == 'SHARED5_' + c['revision'])
         check(c['guards'] and all(v.get(k) == val for k, val in c['guards'].items()))
         check(v['OVERAGE'] == 'BLOCK_OVERAGE' and now() < stamp(c['expires']))
 
     def inspect(self):
         self.verify_source()
         rows = self.api(HISTORY)
-        return rows, decision(self.cfg, rows, self.api(OPEN), now())
+        status = decision(self.cfg, rows, self.api(OPEN), now())
+        return active_rows(rows), status
 
     def reserve(self, rows, key):
         current, status = self.inspect()
         if status[0] in ('busy','wait','check','done'):
             return None
-        check(same(rows, current) and status == ('claim', key))
+        check(same(rows, current) and key == claim_key(rows) and status == ('claim', key))
         row = self.api('/issues', {'title': self.cfg['prefixes'][1] + key, 'body': PENDING})
         check(row['user']['id'] == self.cfg['owner_id'] and row['user']['login'] == self.cfg['owner'])
         check(type(row['number']) is int and row['number'] > rows[0]['number'] and row['state'] == 'open'
               and row['created_at'] == row['updated_at'] and row['body'] == PENDING)
-        check(row['title'] == self.cfg['prefixes'][1] + key and slot(stamp(row['created_at'])) == key)
+        check(row['title'] == self.cfg['prefixes'][1] + key)
+        if stamp(row['created_at']) < next_eligible(rows):
+            self.record(row, UNSENT, 'closed')
+            raise Hold()
         if row['number'] != rows[0]['number'] + 1:
             # A competing client got the next number. This exact POST returned
             # our own unused reservation. Never alter a competitor or an unknown POST.
@@ -234,7 +260,8 @@ class Ledger:
 
     def validate(self, row, rows, key):
         latest, status = self.inspect()
-        check(status == ('busy', None) and same(latest, [row] + rows[:15]))
+        check(status == ('busy', None) and len(latest) in (min(16,len(rows)+1),min(15,len(rows)+1))
+              and same(latest, ([row] + rows)[:len(latest)]))
         check(same([self.api('/issues/' + str(row['number']))], [row]))
         check(decision(self.cfg, rows, [], now()) == ('claim', key))
 

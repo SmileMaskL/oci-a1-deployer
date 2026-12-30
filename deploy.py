@@ -15,12 +15,7 @@ from ledger import (Ledger, check, stamp, now, slot, ZONE, NoRedirect, HISTORY, 
                     EMPTY, THROTTLE, UNSENT, INTERRUPTED, PENDING, brief_wait, signature)
 from machine import Host
 
-SCHEDULE = '49 1,3,5,7,9,11,13,15,17,19,21,23 * * *'
-FOLLOW_UP = '19 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
-LATE_CHECK = '47 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
-INTERVAL = '4,34 * * * *'
-OPEN_CHECK = '19 1,3,5,7,9,11,13,15,17,19,21,23 * * *'
-RECHECKS = (INTERVAL, OPEN_CHECK)
+SCHEDULE = '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
 
 
 def allowed(env, cfg):
@@ -44,8 +39,7 @@ def allowed(env, cfg):
             return False
         check(purpose == 'appointment' and env.get('NOTIFY') == 'mobile' and not env.get('SCHEDULE'))
     else:
-        check(event == 'schedule' and env['SCHEDULE'] in (SCHEDULE, FOLLOW_UP, LATE_CHECK, *RECHECKS))
-        check(job == 'inspect' or env['SCHEDULE'] == SCHEDULE)
+        check(event == 'schedule' and env['SCHEDULE'] == SCHEDULE and job == 'inspect')
     check(env['AUTO'] == 'single' and env.get('NOTIFY') in ('private', 'mobile'))
     return True
 
@@ -67,16 +61,6 @@ def ready_at(t):
     return t <= current < t + dt.timedelta(minutes=30) and slot(t) == slot(current)
 
 
-def follow_up_due(t, key, schedule=FOLLOW_UP):
-    """A late follow-up cannot claim the beginning of another window."""
-    local = t.astimezone(ZONE)
-    start = local.replace(hour=local.hour - local.hour % 2, minute=49, second=0, microsecond=0)
-    if start > local:
-        start -= dt.timedelta(hours=2)
-    after = {FOLLOW_UP: 30, LATE_CHECK: 58}[schedule]
-    return bool(key and slot(start) == slot(local) == key and local >= start + dt.timedelta(minutes=after))
-
-
 def push(kind, *, detail=''):
     message = {
         'online': 'A1 서버 가동 확인. 추가 신청을 중단했습니다. 첫 연결 전 서버 지문을 확인하세요.',
@@ -96,6 +80,8 @@ def push(kind, *, detail=''):
 
 
 def notify(ledger, row, text):
+    if text == 'empty':
+        return 'normal'  # The verified private receipt is enough. No mention for a full region.
     ledger.note(row, text)
     if text in ('online','hold','schedule','expiry') and os.environ.get('NOTIFY') == 'mobile':
         marker = 'push_' + text
@@ -221,30 +207,21 @@ def execute(journal, factory, scheduled, *, target=None):
         return 'normal'
     if mode == 'claim' and target is not None:
         current = now()
-        if not (target <= current < target + dt.timedelta(minutes=30) and key == slot(target) == slot(current)):
+        if not (target <= current < target + dt.timedelta(minutes=30) and slot(target) == slot(current)):
             return 'normal'
-    schedule = os.environ.get('SCHEDULE')
-    if mode == 'claim' and schedule in RECHECKS:
-        # A delayed check uses only the currently open journal window. Never
-        # reserve near the cutoff, or replay a missed period from yesterday.
-        instant = now()
-        if not key or key != slot(instant) or slot(instant + dt.timedelta(seconds=90)) != key:
-            return 'normal'
-    if mode == 'claim' and schedule in (FOLLOW_UP, LATE_CHECK) and not follow_up_due(now(), key, schedule):
-        return 'normal'
     if mode in ('done', 'check') and journal.noted(rows[0], 'push_online'):
         return 'normal'
     if mode == 'done':
         check(factory().online(key))
         return notify(journal, rows[0], 'online')
-    host = factory()
     if mode == 'check':
-        return observe(journal, host, rows[0], key)
+        return observe(journal, factory(), rows[0], key)
     check(mode == 'claim')
     row = journal.reserve(rows, key)
     if row is None:
         return 'normal'
     try:
+        host = factory()
         sid = host.inventory()
         vm = host.plan(sid)
         host.validate(vm, sid)
@@ -291,7 +268,7 @@ def alert_on_loss_of_journal(cfg, env):
             return
     except Exception:
         # Bound fallback noise if both the private and public APIs are down.
-        if now().hour != 10:
+        if now().hour != 10 or now().minute >= 5:
             return
     push('hold')
 

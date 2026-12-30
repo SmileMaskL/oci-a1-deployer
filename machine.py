@@ -127,7 +127,7 @@ class Host:
               and nic.assign_ipv6_ip is False and vm.instance_options.are_legacy_imds_endpoints_disabled is True)
 
     def submit(self, vm, key):
-        check(re.fullmatch(r'\d{8}-\d{2}', key))
+        check(re.fullmatch(r'v5-[1-9][0-9]{0,11}', key))
         token = digest(self.c['journal'] + '-a1-' + key)
         instance = self.vm.launch_instance(vm, opc_retry_token=token, retry_strategy=self.no_retry).data
         check(instance.id and instance.shape == SHAPE and instance.compartment_id == self.root)
