@@ -199,7 +199,7 @@ class Offline(TestCase):
     def test_follow_up_schedule_and_permissions(self):
         flow=(Path(__file__).parent/'.github/workflows/deploy.yml').read_text(encoding='utf8')
         self.assertEqual([s.strip() for s in flow.splitlines() if '- cron:' in s],
-                         ["- cron: '"+cron+"'" for cron in (d.SCHEDULE,d.FOLLOW_UP,d.LATE_CHECK)])
+                         ["- cron: '"+cron+"'" for cron in (d.SCHEDULE,d.FOLLOW_UP,d.LATE_CHECK,*d.RECHECKS)])
         self.assertIn('group: single-host',flow)
         self.assertIn('cancel-in-progress: false',flow)
         self.assertIn('runs-on: ubuntu-24.04',flow)
@@ -296,6 +296,64 @@ class Offline(TestCase):
         self.host.submit.assert_not_called()
         self.assertFalse(d.follow_up_due(T.replace(hour=0,minute=0),None))
         self.assertFalse(d.follow_up_due(T+H/2,j.slot(T+2*H)))
+
+    def test_cadence_including_local_midnight(self):
+        moments=[]
+        for expr in (d.SCHEDULE,d.FOLLOW_UP,d.LATE_CHECK,*d.RECHECKS):
+            mins,hours,rest=expr.split(' ',2)
+            self.assertEqual(rest,'* * *')
+            for h in (range(24) if hours=='*' else map(int,hours.split(','))):
+                moments.extend(((h+9)%24)*60+m for m in map(int,mins.split(',')))
+        self.assertEqual(len(moments),96)
+        moments.sort()
+        gaps=[b-a for a,b in zip(moments,moments[1:]+[moments[0]+1440])]
+        self.assertEqual((min(gaps),max(gaps)),(13,17))
+        rows=self.start
+        sent=[]
+        for m in moments:
+            t=T.replace(minute=0)+dt.timedelta(minutes=m)
+            if j.decision(self.cfg,rows,[],t)[0]=='claim':
+                sent.append(t)
+                rows=[dict(row(len(rows)+1,t,owner=m%2==1),
+                           closed_at=(t+dt.timedelta(seconds=20)).isoformat())]+rows[:15]
+        self.assertTrue(0<len(sent)<=12)
+        self.assertTrue(all(y-x>=2*H+dt.timedelta(seconds=20) for x,y in zip(sent,sent[1:])))
+
+    def test_rechecks_cannot_release_timers_or_replace_approval(self):
+        for schedule in d.RECHECKS:
+            env=dict(self.env,SCHEDULE=schedule)
+            self.assertTrue(d.allowed(env,self.cfg))
+            for kv in [dict(GITHUB_JOB='timed'),dict(GITHUB_ACTOR_ID='19'),dict(AUTO='off'),
+                       dict(GITHUB_RUN_ATTEMPT='2'),dict(REVIEWED='d'*40)]:
+                with self.assertRaises(j.Hold):
+                    d.allowed(dict(env,**kv),self.cfg)
+
+    def test_cooldown_and_busy_rechecks_do_not_contact_cloud(self):
+        factory=Mock()
+        for schedule in d.RECHECKS:
+            os.environ['SCHEDULE']=schedule
+            for owner in (True,False):
+                at=T+H/2
+                for prev in [row(2,T,owner=owner),row(2,at,j.PENDING,'open',owner)]:
+                    rows=[prev]+self.start
+                    self.journal.inspect.return_value=rows,j.decision(self.cfg,rows,[prev] if prev['state']=='open' else [],at)
+                    self.clock.return_value=at
+                    d.execute(self.journal,factory,True)
+        self.journal.reserve.assert_not_called()
+        factory.assert_not_called()
+
+    def test_recheck_recovers_partial_hour_but_skips_boundary(self):
+        os.environ['SCHEDULE']=d.INTERVAL
+        for t in (T.replace(minute=0), T+dt.timedelta(minutes=77),T+2*H):
+            self.clock.return_value=t
+            self.call()
+        self.host.submit.assert_not_called()
+        t=T+dt.timedelta(minutes=15)
+        self.clock.return_value=t
+        self.journal.reserve.return_value=row(2,t,j.PENDING,'open')
+        self.call()
+        self.journal.reserve.assert_called_once_with(self.start,j.slot(t))
+        self.host.submit.assert_called_once()
 
     def test_two_hours_start_at_confirmation_not_first_contact(self):
         primary=T+14*H

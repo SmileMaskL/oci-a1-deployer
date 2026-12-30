@@ -18,6 +18,9 @@ from machine import Host
 SCHEDULE = '49 1,3,5,7,9,11,13,15,17,19,21,23 * * *'
 FOLLOW_UP = '19 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
 LATE_CHECK = '47 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
+INTERVAL = '4,34 * * * *'
+OPEN_CHECK = '19 1,3,5,7,9,11,13,15,17,19,21,23 * * *'
+RECHECKS = (INTERVAL, OPEN_CHECK)
 
 
 def allowed(env, cfg):
@@ -41,7 +44,7 @@ def allowed(env, cfg):
             return False
         check(purpose == 'appointment' and env.get('NOTIFY') == 'mobile' and not env.get('SCHEDULE'))
     else:
-        check(event == 'schedule' and env['SCHEDULE'] in (SCHEDULE, FOLLOW_UP, LATE_CHECK))
+        check(event == 'schedule' and env['SCHEDULE'] in (SCHEDULE, FOLLOW_UP, LATE_CHECK, *RECHECKS))
         check(job == 'inspect' or env['SCHEDULE'] == SCHEDULE)
     check(env['AUTO'] == 'single' and env.get('NOTIFY') in ('private', 'mobile'))
     return True
@@ -221,6 +224,12 @@ def execute(journal, factory, scheduled, *, target=None):
         if not (target <= current < target + dt.timedelta(minutes=30) and key == slot(target) == slot(current)):
             return 'normal'
     schedule = os.environ.get('SCHEDULE')
+    if mode == 'claim' and schedule in RECHECKS:
+        # A delayed check uses only the currently open journal window. Never
+        # reserve near the cutoff, or replay a missed period from yesterday.
+        instant = now()
+        if not key or key != slot(instant) or slot(instant + dt.timedelta(seconds=90)) != key:
+            return 'normal'
     if mode == 'claim' and schedule in (FOLLOW_UP, LATE_CHECK) and not follow_up_due(now(), key, schedule):
         return 'normal'
     if mode in ('done', 'check') and journal.noted(rows[0], 'push_online'):
